@@ -149,8 +149,8 @@ export type DirectorCastKind = 'SINGLE' | 'PACK_5' | 'HORDE_12' | 'FRENZY';
 
 export const DIRECTOR_START_DREAD = 100;
 export const DIRECTOR_MAX_DREAD = 400;
-export const DIRECTOR_REGEN_BASE = 8;
-export const DIRECTOR_REGEN_PER_DEFENDER = 2.5;
+export const DIRECTOR_REGEN_BASE = 4.5;
+export const DIRECTOR_REGEN_PER_DEFENDER = 3.0;
 export const DIRECTOR_REGEN_WAVE_MULT = [1.0, 1.15, 1.3, 1.45, 1.6] as const;
 export const DIRECTOR_ALL_DOWN_REGEN_MULT = 1.5;
 
@@ -226,12 +226,15 @@ export interface DefenderState {
   combo: number;
   swordTier: SwordTier;
   facingAngle: number;
-  // Input state
+  // Input state (independent move / aim / swing intents)
   moveX: number;
   moveY: number;
+  vx: number;
+  vy: number;
   manualAim: boolean;
   aimAngle: number;
   manualAttack: boolean;
+  swingRequested: boolean;
   // Combat & movement timers
   attackCooldown: number;
   dashCooldown: number;
@@ -347,6 +350,22 @@ export type SimEvent =
 
 // Client Commands (shared by Defenders, Human Director, and AI Director)
 export type ClientCommand =
+  | {
+      type: 'DEF_MOVE';
+      actorId: string;
+      moveX: number;
+      moveY: number;
+    }
+  | {
+      type: 'DEF_DASH';
+      actorId: string;
+    }
+  | {
+      type: 'DEF_SWING';
+      actorId: string;
+      aimAngle?: number;
+      manualAim?: boolean;
+    }
   | {
       type: 'MOVE_AIM';
       actorId: string;

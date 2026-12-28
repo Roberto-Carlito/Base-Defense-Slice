@@ -359,4 +359,175 @@ describe('Greybox Vertical Slice Simulation Engine', () => {
     expect(state.deployables[0].hp).toBeLessThan(initialHp);
     expect(AI_DIRECTOR_ACTOR_ID).toBe('AI_DIRECTOR');
   });
+
+  it('Simultaneous DEF_MOVE + DEF_DASH and DEF_MOVE + DEF_SWING preserve movement without cancelling', () => {
+    const state = createMatch({ seed: 123 });
+    const def = addDefender(state, 'def_1', 'Knight');
+    state.phase = 'SIEGE';
+    state.director.mode = 'HUMAN';
+    def.x = 12;
+    def.y = 16;
+
+    // 1. DEF_MOVE + DEF_SWING on the exact same tick -> swings AND moves at full speed (5.5 tiles/s)
+    const startX = def.x;
+    enqueueCommand(state, { type: 'DEF_MOVE', actorId: def.id, moveX: 1, moveY: 0 });
+    enqueueCommand(state, { type: 'DEF_SWING', actorId: def.id });
+    stepMatch(state, FIXED_DT);
+
+    expect(def.moveX).toBe(1);
+    expect(def.vx).toBeCloseTo(5.5, 5);
+    expect(def.vy).toBe(0);
+    expect(def.x).toBeGreaterThan(startX + 0.25); // 5.5 * 0.05 = 0.275 tiles moved during swing tick!
+    expect(state.events.some((e) => e.kind === 'SLASH')).toBe(true);
+
+    // 2. DEF_MOVE + DEF_DASH on the exact same tick -> dashes in move direction and preserves moveX/moveY
+    const preDashX = def.x;
+    enqueueCommand(state, { type: 'DEF_MOVE', actorId: def.id, moveX: 0, moveY: 1 });
+    enqueueCommand(state, { type: 'DEF_DASH', actorId: def.id });
+    stepMatch(state, FIXED_DT);
+
+    expect(def.moveX).toBe(0);
+    expect(def.moveY).toBe(1);
+    expect(def.dashDirX).toBe(0);
+    expect(def.dashDirY).toBe(1);
+    expect(def.dashTimer).toBeGreaterThan(0);
+    expect(def.invulnTimer).toBeGreaterThan(0);
+    expect(def.y).toBeGreaterThan(16 + 0.5); // burst speed 16 tiles/s * 0.05s = 0.8 tiles
+    expect(def.x).toBeCloseTo(preDashX, 5);
+
+    // After dash completes, hero immediately continues moving south at exact moveDir * 5.5
+    for (let i = 0; i < 4; i++) {
+      stepMatch(state, FIXED_DT);
+    }
+    expect(def.dashTimer).toBe(0);
+    expect(def.vy).toBeCloseTo(5.5, 5);
+
+    // 3. Releasing move input sets velocity to (0, 0) on that exact tick (zero drift/inertia)
+    const beforeStopX = def.x;
+    const beforeStopY = def.y;
+    enqueueCommand(state, { type: 'DEF_MOVE', actorId: def.id, moveX: 0, moveY: 0 });
+    stepMatch(state, FIXED_DT);
+
+    expect(def.vx).toBe(0);
+    expect(def.vy).toBe(0);
+    expect(def.x).toBe(beforeStopX);
+    expect(def.y).toBe(beforeStopY);
+  });
+
+  it('Auto-swing triggers reliably while moving when a living zombie is in reach', () => {
+    const state = createMatch({ seed: 202 });
+    const def = addDefender(state, 'def_1', 'Strider');
+    state.phase = 'SIEGE';
+    state.director.mode = 'HUMAN';
+    def.x = 12;
+    def.y = 16;
+
+    const z = makeZombie('z_move', 13.5, 16, 60, 0);
+    z.speed = 0;
+    state.zombies.push(z);
+
+    enqueueCommand(state, { type: 'DEF_MOVE', actorId: def.id, moveX: 0, moveY: 1 });
+    stepMatch(state, FIXED_DT);
+
+    expect(def.y).toBeGreaterThan(16.2); // Still moving!
+    expect(z.hp).toBeLessThan(60); // Auto-swung and hit zombie while moving!
+    expect(state.events.some((e) => e.kind === 'SLASH')).toBe(true);
+  });
+
+  it('Wave 1 SIEGE -> Wave 2 PREP clears all zombies, telegraphs, and frenzy zones so Keep HP cannot drop during PREP', () => {
+    const state = createMatch({ seed: 303 });
+    const def = addDefender(state, 'def_1', 'Knight');
+    def.x = 5;
+    def.y = 5;
+    state.wave = 1;
+    state.phase = 'SIEGE';
+    state.phaseTimer = FIXED_DT; // Will expire on this tick!
+    state.director.mode = 'HUMAN';
+
+    // Put leftover zombie right against the Keep, plus active telegraph and frenzy zone
+    const z = makeZombie('z_leftover', 26.2, 16, 60, 12);
+    z.attackCooldown = 1.0; // Won't kill Keep on the transition tick itself
+    state.zombies.push(z);
+    state.telegraphs.push({
+      id: 'tel_leftover',
+      kind: 'PACK_5',
+      x: 34,
+      y: 16,
+      radius: 1.8,
+      duration: 2.0,
+      remaining: 1.0,
+      spawningActive: false,
+      spawnsRemaining: 5,
+      spawnInterval: 0,
+      spawnAccumulator: 0,
+    });
+    state.frenzyZones.push({
+      id: 'frz_leftover',
+      x: 34,
+      y: 16,
+      radius: 4.0,
+      remaining: 5.0,
+      duration: 6.0,
+    });
+
+    stepMatch(state, FIXED_DT);
+
+    expect(state.wave).toBe(2);
+    expect(state.phase).toBe('PREP');
+    expect(state.phaseTimer).toBe(PREP_DURATION);
+    expect(state.zombies).toHaveLength(0);
+    expect(state.telegraphs).toHaveLength(0);
+    expect(state.frenzyZones).toHaveLength(0);
+
+    // Step through entire 20s PREP phase -> Keep HP must remain completely untouched
+    const keepHpAtPrepStart = state.keep.hp;
+    for (let i = 0; i < 40; i++) {
+      stepMatch(state, FIXED_DT);
+    }
+    expect(state.phase).toBe('PREP');
+    expect(state.keep.hp).toBe(keepHpAtPrepStart);
+    expect(state.zombies).toHaveLength(0);
+  });
+
+  it('Solo Wave 1 pacing: passive Dread regen is (4.5 + 3.0 * N) * WaveMult and AI never casts HORDE_12 in Wave 1', () => {
+    const state = createMatch({ seed: 404 });
+    addDefender(state, 'def_1', 'Solo');
+    state.wave = 1;
+    state.phase = 'SIEGE';
+    state.director.dread = 350;
+    state.director.mode = 'HUMAN';
+
+    // Exact 1s check (20 ticks): for N=1, Wave 1 mult=1.0 -> (4.5 + 3.0 * 1) = 7.5 Dread/s
+    for (let i = 0; i < 20; i++) {
+      stepMatch(state, FIXED_DT);
+    }
+    expect(state.director.dread).toBeCloseTo(357.5, 4);
+
+    // Switch back to AI and sample 200 distinct ticks in Wave 1 with huge Dread -> zero HORDE_12 casts
+    setDirectorMode(state, 'AI', null);
+    for (let t = 0; t < 200; t++) {
+      state.tick = t * 13;
+      state.director.dread = 400;
+      const cmds = pickDirectorAiCommands(state);
+      for (const cmd of cmds) {
+        if (cmd.type === 'DIR_CAST') {
+          expect(cmd.cast).not.toBe('HORDE_12');
+        }
+      }
+    }
+
+    // Wave 2+ unlocks HORDE_12
+    state.wave = 2;
+    let sawHordeInWave2 = false;
+    for (let t = 0; t < 50; t++) {
+      state.tick = t * 13;
+      state.director.dread = 400;
+      const cmds = pickDirectorAiCommands(state);
+      if (cmds.some((c) => c.type === 'DIR_CAST' && c.cast === 'HORDE_12')) {
+        sawHordeInWave2 = true;
+        break;
+      }
+    }
+    expect(sawHordeInWave2).toBe(true);
+  });
 });

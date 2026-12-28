@@ -7,10 +7,8 @@ import type { GameRenderer } from './renderer.js';
 
 export interface JoystickVisualState {
   active: boolean;
-  originX: number;
-  originY: number;
-  knobX: number;
-  knobY: number;
+  offsetX: number; // knob pixel offset relative to anchored joystick base center
+  offsetY: number;
 }
 
 export interface InputCallbacks {
@@ -19,8 +17,10 @@ export interface InputCallbacks {
   setSelectedBuild: (kind: DeployableKind | null) => void;
   getSelectedCast: () => DirectorCastKind | null;
   setSelectedCast: (cast: DirectorCastKind | null) => void;
-  onMoveAim: (moveX: number, moveY: number, aimAngle: number, manualAim: boolean, manualAttack: boolean) => void;
+  onMove: (moveX: number, moveY: number) => void;
+  onDesktopAim: (moveX: number, moveY: number, aimAngle: number, manualAttack: boolean) => void;
   onDash: () => void;
+  onSwing: (aimAngle?: number, manualAim?: boolean) => void;
   onBuild: (kind: DeployableKind, tileX: number, tileY: number) => void;
   onDirectorCast: (cast: DirectorCastKind, x: number, y: number) => void;
   onZoomChange: (zoom: number) => void;
@@ -28,11 +28,20 @@ export interface InputCallbacks {
   onJoystickChange: (joy: JoystickVisualState) => void;
 }
 
-const JOYSTICK_MAX_RADIUS = 54;
+export const JOYSTICK_MAX_RADIUS = 50;
+const JOYSTICK_DEADZONE_FRAC = 0.12; // 12% inner deadzone
+const JOYSTICK_FULL_SPEED_FRAC = 0.75; // full speed reached at 75% stick radius
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
 
 /**
- * Mobile-first virtual joystick + pinch zoom + action buttons controller,
- * with full Desktop WASD / Space / mouse aim / scroll wheel fallback.
+ * Mobile-first multi-touch isolated input controller:
+ * - Anchored bottom-left virtual joystick tracked exclusively by `joystickPointerId`.
+ * - Independent `DEF_MOVE`, `DEF_DASH`, `DEF_SWING` intents (never drop movement on button tap).
+ * - Two-finger canvas pinch zoom strictly excludes `joystickPointerId`.
+ * - Desktop WASD / Space / mouse aim / scroll wheel fallback.
  */
 export class InputController {
   private canvas: HTMLCanvasElement;
@@ -46,13 +55,15 @@ export class InputController {
   private pointerScreenX = 0;
   private pointerScreenY = 0;
 
-  // Touch joystick & pinch zoom state
-  private activePointers = new Map<number, { x: number; y: number; type: string }>();
+  // Strictly isolated joystick pointer state
   private joystickPointerId: number | null = null;
-  private joyOriginX = 0;
-  private joyOriginY = 0;
+  private joyBaseCenterX = 0;
+  private joyBaseCenterY = 0;
   private joyVecX = 0;
   private joyVecY = 0;
+
+  // Canvas-only non-joystick touch pointers for pinch zoom
+  private canvasTouchPointers = new Map<number, { x: number; y: number }>();
   private lastPinchDist: number | null = null;
 
   private tickHandle: ReturnType<typeof setInterval> | null = null;
@@ -67,13 +78,13 @@ export class InputController {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
-    this.canvas.addEventListener('pointerdown', this.onPointerDown);
-    window.addEventListener('pointermove', this.onPointerMove);
-    window.addEventListener('pointerup', this.onPointerUp);
-    window.addEventListener('pointercancel', this.onPointerUp);
+    this.canvas.addEventListener('pointerdown', this.onCanvasPointerDown);
+    window.addEventListener('pointermove', this.onWindowPointerMove);
+    window.addEventListener('pointerup', this.onWindowPointerUp);
+    window.addEventListener('pointercancel', this.onWindowPointerUp);
     this.canvas.addEventListener('contextmenu', this.onContextMenu);
 
-    // Emit movement/aim commands at 20 Hz to match simulation tick rate
+    // Emit movement intents at 20 Hz to match simulation tick rate
     this.tickHandle = setInterval(this.onInputTick, 50);
   }
 
@@ -81,16 +92,116 @@ export class InputController {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     this.canvas.removeEventListener('wheel', this.onWheel);
-    this.canvas.removeEventListener('pointerdown', this.onPointerDown);
-    window.removeEventListener('pointermove', this.onPointerMove);
-    window.removeEventListener('pointerup', this.onPointerUp);
-    window.removeEventListener('pointercancel', this.onPointerUp);
+    this.canvas.removeEventListener('pointerdown', this.onCanvasPointerDown);
+    window.removeEventListener('pointermove', this.onWindowPointerMove);
+    window.removeEventListener('pointerup', this.onWindowPointerUp);
+    window.removeEventListener('pointercancel', this.onWindowPointerUp);
     this.canvas.removeEventListener('contextmenu', this.onContextMenu);
 
     if (this.tickHandle) {
       clearInterval(this.tickHandle);
       this.tickHandle = null;
     }
+  }
+
+  /** Called by the anchored bottom-left joystick pad's `onPointerDown`. */
+  public startJoystick(pointerId: number, clientX: number, clientY: number, padRect: DOMRect): void {
+    // Ignore secondary touches on the pad if joystick is already owned by another finger
+    if (this.joystickPointerId !== null && this.joystickPointerId !== pointerId) {
+      return;
+    }
+    this.joystickPointerId = pointerId;
+    this.joyBaseCenterX = padRect.left + padRect.width * 0.5;
+    this.joyBaseCenterY = padRect.top + padRect.height * 0.5;
+    this.manualAim = false;
+    this.updateJoystickFromClientPos(clientX, clientY);
+  }
+
+  /** Called on `pointermove` when `pointerId === joystickPointerId`. */
+  public moveJoystick(pointerId: number, clientX: number, clientY: number): void {
+    if (pointerId !== this.joystickPointerId) return;
+    this.updateJoystickFromClientPos(clientX, clientY);
+  }
+
+  /** Called on `pointerup` / `pointercancel` when `pointerId === joystickPointerId`. */
+  public endJoystick(pointerId: number): void {
+    if (pointerId !== this.joystickPointerId) return;
+    this.joystickPointerId = null;
+    this.joyVecX = 0;
+    this.joyVecY = 0;
+    this.cb.onJoystickChange({ active: false, offsetX: 0, offsetY: 0 });
+    // Immediately emit stop so defender velocity snaps to (0, 0) on release tick
+    this.emitMoveNow();
+  }
+
+  private updateJoystickFromClientPos(clientX: number, clientY: number): void {
+    const dx = clientX - this.joyBaseCenterX;
+    const dy = clientY - this.joyBaseCenterY;
+    const len = Math.hypot(dx, dy);
+    const clampedLen = Math.min(len, JOYSTICK_MAX_RADIUS);
+    const nx = len > 1e-4 ? dx / len : 0;
+    const ny = len > 1e-4 ? dy / len : 0;
+
+    // Visual knob offset stays inside the anchored pad ring
+    const offsetX = nx * clampedLen;
+    const offsetY = ny * clampedLen;
+
+    // 12% inner deadzone, full speed cleanly reached at 75% stick radius
+    const normDist = len / JOYSTICK_MAX_RADIUS;
+    if (normDist <= JOYSTICK_DEADZONE_FRAC) {
+      this.joyVecX = 0;
+      this.joyVecY = 0;
+    } else {
+      const mag = clamp(
+        (normDist - JOYSTICK_DEADZONE_FRAC) / (JOYSTICK_FULL_SPEED_FRAC - JOYSTICK_DEADZONE_FRAC),
+        0,
+        1,
+      );
+      this.joyVecX = nx * mag;
+      this.joyVecY = ny * mag;
+    }
+
+    this.cb.onJoystickChange({ active: true, offsetX, offsetY });
+    this.emitMoveNow();
+  }
+
+  private getCurrentMoveVector(): { moveX: number; moveY: number } {
+    if (this.joystickPointerId !== null) {
+      return { moveX: this.joyVecX, moveY: this.joyVecY };
+    }
+
+    let kbX = 0;
+    let kbY = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) kbY -= 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) kbY += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kbX -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) kbX += 1;
+
+    const kbLen = Math.hypot(kbX, kbY);
+    if (kbLen > 0) {
+      kbX /= kbLen;
+      kbY /= kbLen;
+    }
+    return { moveX: kbX, moveY: kbY };
+  }
+
+  private emitMoveNow(): void {
+    const { moveX, moveY } = this.getCurrentMoveVector();
+    if (this.cb.getRole() === 'DIRECTOR') {
+      return;
+    }
+    if (this.manualAim) {
+      this.updateDesktopAimAngle();
+      this.cb.onDesktopAim(moveX, moveY, this.aimAngle, this.mouseDown);
+    } else {
+      this.cb.onMove(moveX, moveY);
+    }
+  }
+
+  private isInsideHudOrJoystick(clientX: number, clientY: number): boolean {
+    const el = document.elementFromPoint(clientX, clientY);
+    if (!el) return false;
+    return Boolean(el.closest('[data-hud-zone="true"]'));
   }
 
   private onContextMenu = (e: MouseEvent): void => {
@@ -105,6 +216,7 @@ export class InputController {
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
     const code = e.code;
+    const wasDown = this.keys.has(code);
     this.keys.add(code);
 
     const role = this.cb.getRole();
@@ -120,6 +232,8 @@ export class InputController {
         this.cb.setSelectedBuild(this.cb.getSelectedBuild() === 'TURRET' ? null : 'TURRET');
       } else if (code === 'Escape') {
         this.cb.setSelectedBuild(null);
+      } else if (!wasDown && (code === 'KeyW' || code === 'KeyA' || code === 'KeyS' || code === 'KeyD' || code.startsWith('Arrow'))) {
+        this.emitMoveNow();
       }
     } else {
       if (code === 'Digit1') this.cb.setSelectedCast('SINGLE');
@@ -131,6 +245,14 @@ export class InputController {
 
   private onKeyUp = (e: KeyboardEvent): void => {
     this.keys.delete(e.code);
+    const code = e.code;
+    if (
+      this.cb.getRole() === 'DEFENDER' &&
+      (code === 'KeyW' || code === 'KeyA' || code === 'KeyS' || code === 'KeyD' || code.startsWith('Arrow'))
+    ) {
+      // Immediately emit updated/zero velocity on key release tick
+      this.emitMoveNow();
+    }
   };
 
   private onWheel = (e: WheelEvent): void => {
@@ -140,23 +262,18 @@ export class InputController {
     this.cb.onZoomChange(z);
   };
 
-  private onPointerDown = (e: PointerEvent): void => {
-    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+  private onCanvasPointerDown = (e: PointerEvent): void => {
+    // Never steal or affect an active joystick touch
+    if (e.pointerId === this.joystickPointerId) return;
 
-    // Two-finger pinch zoom on touch devices
-    if (this.activePointers.size === 2) {
-      const pts = Array.from(this.activePointers.values());
-      this.lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-      this.clearJoystick();
-      return;
-    }
+    // Ignore taps landing inside HUD or joystick overlays
+    if (this.isInsideHudOrJoystick(e.clientX, e.clientY)) return;
 
     const world = this.renderer.screenToWorld(e.clientX, e.clientY);
-    this.cb.onPointerWorldMove(world.x, world.y, true);
-
     const role = this.cb.getRole();
 
     if (e.pointerType === 'mouse') {
+      this.cb.onPointerWorldMove(world.x, world.y, true);
       if (e.button === 2) {
         this.cb.setSelectedBuild(null);
         return;
@@ -182,10 +299,20 @@ export class InputController {
       this.pointerScreenX = e.clientX;
       this.pointerScreenY = e.clientY;
       this.updateDesktopAimAngle();
+      this.cb.onSwing(this.aimAngle, true);
       return;
     }
 
-    // Touch input handling
+    // Touch on canvas (separate from anchored joystick & buttons)
+    this.canvasTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    // Two-finger pinch zoom strictly uses non-joystick canvas touches
+    if (this.canvasTouchPointers.size === 2) {
+      const pts = Array.from(this.canvasTouchPointers.values());
+      this.lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      return;
+    }
+
     if (role === 'DIRECTOR') {
       const cast = this.cb.getSelectedCast();
       if (cast) {
@@ -194,49 +321,37 @@ export class InputController {
       return;
     }
 
-    // If a deployable is selected on mobile, tapping the arena places it
+    // Mobile build mode: tapping map outside joystick/HUD places the selected item
     const buildKind = this.cb.getSelectedBuild();
     if (buildKind) {
+      this.cb.onPointerWorldMove(world.x, world.y, true);
       this.cb.onBuild(buildKind, Math.floor(world.x), Math.floor(world.y));
-      this.cb.setSelectedBuild(null);
-      return;
-    }
-
-    // Left half of screen activates the virtual joystick
-    if (e.clientX <= window.innerWidth * 0.55 && this.joystickPointerId === null) {
-      this.joystickPointerId = e.pointerId;
-      this.joyOriginX = e.clientX;
-      this.joyOriginY = e.clientY;
-      this.joyVecX = 0;
-      this.joyVecY = 0;
-      this.manualAim = false;
-      this.cb.onJoystickChange({
-        active: true,
-        originX: this.joyOriginX,
-        originY: this.joyOriginY,
-        knobX: this.joyOriginX,
-        knobY: this.joyOriginY,
-      });
     }
   };
 
-  private onPointerMove = (e: PointerEvent): void => {
-    if (this.activePointers.has(e.pointerId)) {
-      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
-    }
-
-    // Pinch zoom update
-    if (this.activePointers.size === 2 && this.lastPinchDist !== null) {
-      const pts = Array.from(this.activePointers.values());
-      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-      if (this.lastPinchDist > 10 && dist > 10) {
-        const z = this.renderer.adjustZoom(dist / this.lastPinchDist);
-        this.cb.onZoomChange(z);
-      }
-      this.lastPinchDist = dist;
+  private onWindowPointerMove = (e: PointerEvent): void => {
+    // 1. Strict joystick isolation
+    if (e.pointerId === this.joystickPointerId) {
+      this.updateJoystickFromClientPos(e.clientX, e.clientY);
       return;
     }
 
+    // 2. Canvas touch pinch zoom
+    if (this.canvasTouchPointers.has(e.pointerId)) {
+      this.canvasTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.canvasTouchPointers.size === 2 && this.lastPinchDist !== null) {
+        const pts = Array.from(this.canvasTouchPointers.values());
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (this.lastPinchDist > 10 && dist > 10) {
+          const z = this.renderer.adjustZoom(dist / this.lastPinchDist);
+          this.cb.onZoomChange(z);
+        }
+        this.lastPinchDist = dist;
+      }
+      return;
+    }
+
+    // 3. Desktop mouse aim hover
     if (e.pointerType === 'mouse') {
       this.pointerScreenX = e.clientX;
       this.pointerScreenY = e.clientY;
@@ -246,58 +361,26 @@ export class InputController {
         this.manualAim = true;
         this.updateDesktopAimAngle();
       }
-      return;
-    }
-
-    if (e.pointerId === this.joystickPointerId) {
-      const dx = e.clientX - this.joyOriginX;
-      const dy = e.clientY - this.joyOriginY;
-      const len = Math.hypot(dx, dy);
-      const clampedLen = Math.min(len, JOYSTICK_MAX_RADIUS);
-      const nx = len > 1e-3 ? dx / len : 0;
-      const ny = len > 1e-3 ? dy / len : 0;
-      const mag = clampedLen / JOYSTICK_MAX_RADIUS;
-
-      this.joyVecX = nx * mag;
-      this.joyVecY = ny * mag;
-
-      this.cb.onJoystickChange({
-        active: true,
-        originX: this.joyOriginX,
-        originY: this.joyOriginY,
-        knobX: this.joyOriginX + nx * clampedLen,
-        knobY: this.joyOriginY + ny * clampedLen,
-      });
     }
   };
 
-  private onPointerUp = (e: PointerEvent): void => {
-    this.activePointers.delete(e.pointerId);
-    if (this.activePointers.size < 2) {
-      this.lastPinchDist = null;
+  private onWindowPointerUp = (e: PointerEvent): void => {
+    if (e.pointerId === this.joystickPointerId) {
+      this.endJoystick(e.pointerId);
+      return;
+    }
+
+    if (this.canvasTouchPointers.has(e.pointerId)) {
+      this.canvasTouchPointers.delete(e.pointerId);
+      if (this.canvasTouchPointers.size < 2) {
+        this.lastPinchDist = null;
+      }
     }
 
     if (e.pointerType === 'mouse' && e.button === 0) {
       this.mouseDown = false;
     }
-
-    if (e.pointerId === this.joystickPointerId) {
-      this.clearJoystick();
-    }
   };
-
-  private clearJoystick(): void {
-    this.joystickPointerId = null;
-    this.joyVecX = 0;
-    this.joyVecY = 0;
-    this.cb.onJoystickChange({
-      active: false,
-      originX: 0,
-      originY: 0,
-      knobX: 0,
-      knobY: 0,
-    });
-  }
 
   private updateDesktopAimAngle(): void {
     const rect = this.canvas.getBoundingClientRect();
@@ -307,34 +390,15 @@ export class InputController {
   }
 
   private onInputTick = (): void => {
-    let kbX = 0;
-    let kbY = 0;
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) kbY -= 1;
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) kbY += 1;
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kbX -= 1;
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) kbX += 1;
-
-    const kbLen = Math.hypot(kbX, kbY);
-    if (kbLen > 0) {
-      kbX /= kbLen;
-      kbY /= kbLen;
-    }
-
-    const moveX = Math.abs(this.joyVecX) > 0.05 || Math.abs(this.joyVecY) > 0.05 ? this.joyVecX : kbX;
-    const moveY = Math.abs(this.joyVecX) > 0.05 || Math.abs(this.joyVecY) > 0.05 ? this.joyVecY : kbY;
+    const { moveX, moveY } = this.getCurrentMoveVector();
 
     if (this.cb.getRole() === 'DIRECTOR') {
-      // WASD / arrows pan the Director camera
       if (Math.abs(moveX) > 0.01 || Math.abs(moveY) > 0.01) {
         this.renderer.panCamera(moveX * 0.65, moveY * 0.65);
       }
       return;
     }
 
-    if (this.manualAim) {
-      this.updateDesktopAimAngle();
-    }
-
-    this.cb.onMoveAim(moveX, moveY, this.aimAngle, this.manualAim, this.mouseDown);
+    this.emitMoveNow();
   };
 }

@@ -207,9 +207,12 @@ export function addDefender(state: MatchState, id: string, name: string): Defend
     facingAngle: 0,
     moveX: 0,
     moveY: 0,
+    vx: 0,
+    vy: 0,
     manualAim: false,
     aimAngle: 0,
     manualAttack: false,
+    swingRequested: false,
     attackCooldown: 0,
     dashCooldown: 0,
     dashTimer: 0,
@@ -439,6 +442,11 @@ function damageDefender(state: MatchState, defender: DefenderState, damage: numb
     defender.combo = 0;
     defender.swordTier = 1;
     defender.dashTimer = 0;
+    defender.moveX = 0;
+    defender.moveY = 0;
+    defender.vx = 0;
+    defender.vy = 0;
+    defender.swingRequested = false;
     grantDread(state, DIRECTOR_DREAD_DEFENDER_DOWNED);
   }
 }
@@ -675,18 +683,57 @@ function step2ProcessCommands(state: MatchState): void {
   const queue = state.commandQueue.splice(0, state.commandQueue.length);
 
   for (const cmd of queue) {
+    if (cmd.type === 'DEF_MOVE') {
+      const def = state.defenders.find((d) => d.id === cmd.actorId);
+      if (!def) continue;
+
+      const rawX = Number.isFinite(cmd.moveX) ? cmd.moveX : 0;
+      const rawY = Number.isFinite(cmd.moveY) ? cmd.moveY : 0;
+      const len = Math.hypot(rawX, rawY);
+      if (len > 1) {
+        def.moveX = rawX / len;
+        def.moveY = rawY / len;
+      } else {
+        def.moveX = rawX;
+        def.moveY = rawY;
+      }
+      // Instant velocity snap: zero acceleration ramp, zero deceleration drift.
+      def.vx = def.moveX * DEFENDER_SPEED;
+      def.vy = def.moveY * DEFENDER_SPEED;
+      continue;
+    }
+
+    if (cmd.type === 'DEF_SWING') {
+      const def = state.defenders.find((d) => d.id === cmd.actorId);
+      if (!def || def.downed) continue;
+
+      // Independent per-tick swing intent: NEVER overwrites or zeroes moveX/moveY/vx/vy.
+      def.swingRequested = true;
+      if (cmd.manualAim !== undefined) {
+        def.manualAim = Boolean(cmd.manualAim);
+      }
+      if (cmd.aimAngle !== undefined && Number.isFinite(cmd.aimAngle)) {
+        def.aimAngle = cmd.aimAngle;
+      }
+      continue;
+    }
+
     if (cmd.type === 'MOVE_AIM') {
       const def = state.defenders.find((d) => d.id === cmd.actorId);
       if (!def) continue;
 
-      const len = Math.hypot(cmd.moveX, cmd.moveY);
+      const rawX = Number.isFinite(cmd.moveX) ? cmd.moveX : 0;
+      const rawY = Number.isFinite(cmd.moveY) ? cmd.moveY : 0;
+      const len = Math.hypot(rawX, rawY);
       if (len > 1) {
-        def.moveX = cmd.moveX / len;
-        def.moveY = cmd.moveY / len;
+        def.moveX = rawX / len;
+        def.moveY = rawY / len;
       } else {
-        def.moveX = Number.isFinite(cmd.moveX) ? cmd.moveX : 0;
-        def.moveY = Number.isFinite(cmd.moveY) ? cmd.moveY : 0;
+        def.moveX = rawX;
+        def.moveY = rawY;
       }
+      def.vx = def.moveX * DEFENDER_SPEED;
+      def.vy = def.moveY * DEFENDER_SPEED;
       def.manualAim = Boolean(cmd.manualAim);
       if (Number.isFinite(cmd.aimAngle)) {
         def.aimAngle = cmd.aimAngle;
@@ -695,12 +742,13 @@ function step2ProcessCommands(state: MatchState): void {
       continue;
     }
 
-    if (cmd.type === 'DASH') {
+    if (cmd.type === 'DASH' || cmd.type === 'DEF_DASH') {
       const def = state.defenders.find((d) => d.id === cmd.actorId);
       if (!def || def.downed || def.dashCooldown > 0 || def.dashTimer > 0) continue;
 
+      // Independent dash intent: uses current move direction (or facing) without clearing moveX/moveY.
       const moveLen = Math.hypot(def.moveX, def.moveY);
-      if (moveLen > 0.1) {
+      if (moveLen > 0.01) {
         def.dashDirX = def.moveX / moveLen;
         def.dashDirY = def.moveY / moveLen;
       } else {
@@ -896,19 +944,33 @@ function step4Defenders(state: MatchState, dt: number): void {
     if (def.dashCooldown > 0) def.dashCooldown = Math.max(0, def.dashCooldown - dt);
     if (def.invulnTimer > 0) def.invulnTimer = Math.max(0, def.invulnTimer - dt);
 
-    // Movement or Dash burst
+    // Movement or Dash burst (zero acceleration ramp, zero deceleration friction, never frozen by swings)
     const pos = { x: def.x, y: def.y };
     if (def.dashTimer > 0) {
       const dashStep = Math.min(dt, def.dashTimer);
       const dashSpeed = DASH_DISTANCE / DASH_DURATION;
-      pos.x += def.dashDirX * dashSpeed * dashStep;
-      pos.y += def.dashDirY * dashSpeed * dashStep;
+      def.vx = def.dashDirX * dashSpeed;
+      def.vy = def.dashDirY * dashSpeed;
+      pos.x += def.vx * dashStep;
+      pos.y += def.vy * dashStep;
       def.dashTimer = Math.max(0, def.dashTimer - dt);
-    } else if (Math.abs(def.moveX) > 1e-4 || Math.abs(def.moveY) > 1e-4) {
-      pos.x += def.moveX * DEFENDER_SPEED * dt;
-      pos.y += def.moveY * DEFENDER_SPEED * dt;
-      if (!def.manualAim) {
-        def.facingAngle = Math.atan2(def.moveY, def.moveX);
+      if (def.dashTimer === 0) {
+        // Snap right back to current stick/key input velocity the instant dash ends
+        def.vx = def.moveX * DEFENDER_SPEED;
+        def.vy = def.moveY * DEFENDER_SPEED;
+      }
+    } else {
+      def.vx = def.moveX * DEFENDER_SPEED;
+      def.vy = def.moveY * DEFENDER_SPEED;
+      if (Math.abs(def.moveX) > 1e-4 || Math.abs(def.moveY) > 1e-4) {
+        pos.x += def.vx * dt;
+        pos.y += def.vy * dt;
+        if (!def.manualAim) {
+          def.facingAngle = Math.atan2(def.moveY, def.moveX);
+        }
+      } else {
+        def.vx = 0;
+        def.vy = 0;
       }
     }
 
@@ -920,7 +982,11 @@ function step4Defenders(state: MatchState, dt: number): void {
     def.x = pos.x;
     def.y = pos.y;
 
-    // Auto-attack swings automatically when a living zombie is in reach (manual aim override on desktop)
+    // Auto-attack swings automatically when any living zombie is in active sword reach (even while moving).
+    // Independent DEF_SWING / manualAttack triggers swing without affecting movement velocity.
+    const swingIntent = def.swingRequested || def.manualAttack;
+    def.swingRequested = false;
+
     if (def.attackCooldown <= 0) {
       const spec = SWORD_TIERS[def.swordTier];
       let nearestZombie: ZombieState | null = null;
@@ -940,7 +1006,7 @@ function step4Defenders(state: MatchState, dt: number): void {
           ? def.aimAngle
           : Math.atan2(nearestZombie.y - def.y, nearestZombie.x - def.x);
         performSwordSwing(state, def, swingAngle);
-      } else if (def.manualAttack) {
+      } else if (swingIntent) {
         const swingAngle = def.manualAim ? def.aimAngle : def.facingAngle;
         performSwordSwing(state, def, swingAngle);
       }
@@ -1045,6 +1111,10 @@ function step7CleanupAndEndConditions(state: MatchState, dt: number): void {
       state.wave += 1;
       state.phase = 'PREP';
       state.phaseTimer = PREP_DURATION;
+      // Guarantee every 20s PREP phase is a clean breather with zero leftover threats
+      state.zombies = [];
+      state.telegraphs = [];
+      state.frenzyZones = [];
     }
   } else if (state.phase === 'PREP' && state.phaseTimer <= 0) {
     state.phase = 'SIEGE';

@@ -193,11 +193,13 @@ export function pickDirectorAiCommands(state: MatchState): ClientCommand[] {
   const roll = pureRoll(state.rngState, saltBase + 9);
   let chosenCast: DirectorCastKind | null = null;
 
-  // Higher waves bias more toward HORDE_12 and PACK_5 while preserving pressure with SINGLE
-  const hordeChance = state.wave >= 3 ? 0.55 : 0.35;
+  // Higher waves bias more toward HORDE_12 and PACK_5 while preserving pressure with SINGLE.
+  // Restrict HORDE_12 until Wave 2+ so solo Wave 1 stays fair and readable.
+  const canCastHorde = state.wave >= 2;
+  const hordeChance = !canCastHorde ? 0 : state.wave >= 3 ? 0.55 : 0.35;
   const packChance = state.wave >= 2 ? 0.5 : 0.4;
 
-  if (dread >= costHorde && (roll < hordeChance || dread >= 210)) {
+  if (canCastHorde && dread >= costHorde && (roll < hordeChance || dread >= 210)) {
     chosenCast = 'HORDE_12';
   } else if (dread >= costPack && (roll < hordeChance + packChance || dread >= 120)) {
     chosenCast = 'PACK_5';

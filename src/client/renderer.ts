@@ -28,6 +28,7 @@ import { validateBuildPlacement, validateDirectorCast } from '../sim/engine.js';
 export interface RenderOverlayState {
   localEntityId: string | null;
   localRole: PlayerRole;
+  isLocalMode: boolean;
   selectedBuild: DeployableKind | null;
   selectedCast: DirectorCastKind | null;
   pointerWorldX: number;
@@ -198,8 +199,17 @@ export class GameRenderer {
     const overlay = this.getOverlay();
     const alpha = clamp((now - this.snapshotReceivedAt) / Math.max(40, this.snapshotIntervalMs), 0, 1);
 
-    // Build interpolated entity positions
+    // Build rendered entity positions: zero interpolation lag on local hero in ROOM LOCAL,
+    // snappy reconciliation on local hero in multiplayer, smooth interpolation for remote entities/zombies.
     const interpDefenders = snap.defenders.map((d) => {
+      if (d.id === overlay.localEntityId) {
+        if (overlay.isLocalMode || (Math.abs(d.vx) < 1e-4 && Math.abs(d.vy) < 1e-4)) {
+          return d;
+        }
+        const localAlpha = clamp(alpha * 1.85, 0, 1);
+        const p = this.getInterpolatedPos(d.id, d.x, d.y, this.prevSnapshot?.defenders, localAlpha);
+        return { ...d, x: p.x, y: p.y };
+      }
       const p = this.getInterpolatedPos(d.id, d.x, d.y, this.prevSnapshot?.defenders, alpha);
       return { ...d, x: p.x, y: p.y };
     });
@@ -208,12 +218,17 @@ export class GameRenderer {
       return { ...z, x: p.x, y: p.y };
     });
 
-    // Camera follows local hero smoothly (Director pans manually)
+    // Camera locks tightly to local hero (Director pans manually)
     if (overlay.localRole === 'DEFENDER' && overlay.localEntityId) {
       const localHero = interpDefenders.find((d) => d.id === overlay.localEntityId);
       if (localHero) {
-        this.camX = lerp(this.camX, localHero.x, 0.22);
-        this.camY = lerp(this.camY, localHero.y, 0.22);
+        if (overlay.isLocalMode) {
+          this.camX = localHero.x;
+          this.camY = localHero.y;
+        } else {
+          this.camX = lerp(this.camX, localHero.x, 0.55);
+          this.camY = lerp(this.camY, localHero.y, 0.55);
+        }
       }
     }
 
