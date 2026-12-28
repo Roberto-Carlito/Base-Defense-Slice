@@ -1,0 +1,903 @@
+import {
+  ARENA_HEIGHT,
+  ARENA_WIDTH,
+  CAMERA_DEFAULT_ZOOM,
+  CAMERA_MAX_ZOOM,
+  CAMERA_MIN_ZOOM,
+  DEPLOYABLE_CONFIG,
+  DIRECTOR_CAST_CONFIG,
+  DIRECTOR_NEAR_DEFENDER_RADIUS,
+  KEEP_CENTER_X,
+  KEEP_CENTER_Y,
+  KEEP_EXCLUSION_RADIUS,
+  KEEP_MIN_X,
+  KEEP_MIN_Y,
+  KEEP_SIZE,
+  TILE_SIZE,
+  type DefenderState,
+  type DeployableKind,
+  type DeployableState,
+  type DirectorCastKind,
+  type MatchSnapshot,
+  type MatchState,
+  type PlayerRole,
+  type ZombieState,
+} from '../shared/contracts.js';
+import { validateBuildPlacement, validateDirectorCast } from '../sim/engine.js';
+
+export interface RenderOverlayState {
+  localEntityId: string | null;
+  localRole: PlayerRole;
+  selectedBuild: DeployableKind | null;
+  selectedCast: DirectorCastKind | null;
+  pointerWorldX: number;
+  pointerWorldY: number;
+  pointerActive: boolean;
+}
+
+interface DrawItem {
+  sortY: number;
+  draw: (ctx: CanvasRenderingContext2D) => void;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+/**
+ * 60 fps 2D Canvas renderer with 3/4 top-down flat geometric extrusion,
+ * Y-sorted draw order, 10 Hz -> 60 fps snapshot interpolation, zoom (0.65x-1.5x),
+ * Keep exclusion zone ring, and off-screen Keep directional arrow.
+ */
+export class GameRenderer {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+
+  private prevSnapshot: MatchSnapshot | null = null;
+  private currSnapshot: MatchSnapshot | null = null;
+  private snapshotReceivedAt = 0;
+  private snapshotIntervalMs = 100;
+
+  public camX = KEEP_CENTER_X;
+  public camY = KEEP_CENTER_Y;
+  public zoom = CAMERA_DEFAULT_ZOOM;
+
+  private rafId: number | null = null;
+  private getOverlay: () => RenderOverlayState;
+
+  constructor(canvas: HTMLCanvasElement, getOverlay: () => RenderOverlayState) {
+    this.canvas = canvas;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not initialize 2D canvas context');
+    }
+    this.ctx = ctx;
+    this.getOverlay = getOverlay;
+  }
+
+  public pushSnapshot(snapshot: MatchSnapshot): void {
+    const now = performance.now();
+    if (this.currSnapshot) {
+      const dt = now - this.snapshotReceivedAt;
+      if (dt > 20 && dt < 500) {
+        this.snapshotIntervalMs = lerp(this.snapshotIntervalMs, dt, 0.25);
+      }
+      this.prevSnapshot = this.currSnapshot;
+    } else {
+      this.prevSnapshot = snapshot;
+    }
+    this.currSnapshot = snapshot;
+    this.snapshotReceivedAt = now;
+  }
+
+  public setZoom(nextZoom: number): number {
+    this.zoom = clamp(nextZoom, CAMERA_MIN_ZOOM, CAMERA_MAX_ZOOM);
+    return this.zoom;
+  }
+
+  public adjustZoom(multiplier: number): number {
+    return this.setZoom(this.zoom * multiplier);
+  }
+
+  public panCamera(dxTiles: number, dyTiles: number): void {
+    this.camX = clamp(this.camX + dxTiles, 0, ARENA_WIDTH);
+    this.camY = clamp(this.camY + dyTiles, 0, ARENA_HEIGHT);
+  }
+
+  public screenToWorld(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const scale = TILE_SIZE * this.zoom;
+    return {
+      x: this.camX + (sx - rect.width * 0.5) / scale,
+      y: this.camY + (sy - rect.height * 0.5) / scale,
+    };
+  }
+
+  public worldToScreen(wx: number, wy: number): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const scale = TILE_SIZE * this.zoom;
+    return {
+      x: rect.width * 0.5 + (wx - this.camX) * scale,
+      y: rect.height * 0.5 + (wy - this.camY) * scale,
+    };
+  }
+
+  public start(): void {
+    if (this.rafId !== null) return;
+    const loop = (now: number) => {
+      this.render(now);
+      this.rafId = requestAnimationFrame(loop);
+    };
+    this.rafId = requestAnimationFrame(loop);
+  }
+
+  public stop(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private resizeIfNeeded(): { width: number; height: number } {
+    const dpr = window.devicePixelRatio || 1;
+    const width = this.canvas.clientWidth || window.innerWidth;
+    const height = this.canvas.clientHeight || window.innerHeight;
+    const targetW = Math.floor(width * dpr);
+    const targetH = Math.floor(height * dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { width, height };
+  }
+
+  private getInterpolatedPos(
+    id: string,
+    currX: number,
+    currY: number,
+    prevList: Array<{ id: string; x: number; y: number }> | undefined,
+    alpha: number,
+  ): { x: number; y: number } {
+    if (!prevList) return { x: currX, y: currY };
+    const prev = prevList.find((e) => e.id === id);
+    if (!prev) return { x: currX, y: currY };
+    // Avoid interpolating across large respawns/teleports
+    if (Math.hypot(currX - prev.x, currY - prev.y) > 5) {
+      return { x: currX, y: currY };
+    }
+    return {
+      x: lerp(prev.x, currX, alpha),
+      y: lerp(prev.y, currY, alpha),
+    };
+  }
+
+  private render(now: number): void {
+    const { width, height } = this.resizeIfNeeded();
+    const ctx = this.ctx;
+
+    // Background void outside arena
+    ctx.fillStyle = '#0f131a';
+    ctx.fillRect(0, 0, width, height);
+
+    const snap = this.currSnapshot;
+    if (!snap) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 16px ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Connecting to arena...', width * 0.5, height * 0.5);
+      return;
+    }
+
+    const overlay = this.getOverlay();
+    const alpha = clamp((now - this.snapshotReceivedAt) / Math.max(40, this.snapshotIntervalMs), 0, 1);
+
+    // Build interpolated entity positions
+    const interpDefenders = snap.defenders.map((d) => {
+      const p = this.getInterpolatedPos(d.id, d.x, d.y, this.prevSnapshot?.defenders, alpha);
+      return { ...d, x: p.x, y: p.y };
+    });
+    const interpZombies = snap.zombies.map((z) => {
+      const p = this.getInterpolatedPos(z.id, z.x, z.y, this.prevSnapshot?.zombies, alpha);
+      return { ...z, x: p.x, y: p.y };
+    });
+
+    // Camera follows local hero smoothly (Director pans manually)
+    if (overlay.localRole === 'DEFENDER' && overlay.localEntityId) {
+      const localHero = interpDefenders.find((d) => d.id === overlay.localEntityId);
+      if (localHero) {
+        this.camX = lerp(this.camX, localHero.x, 0.22);
+        this.camY = lerp(this.camY, localHero.y, 0.22);
+      }
+    }
+
+    const scale = TILE_SIZE * this.zoom;
+
+    ctx.save();
+    ctx.translate(width * 0.5 - this.camX * scale, height * 0.5 - this.camY * scale);
+    ctx.scale(scale, scale);
+
+    // 1. Arena ground & subtle grid
+    this.drawArenaGround(ctx);
+
+    // 2. Keep Exclusion Zone dashed ring (shown during telegraphs or in Director mode)
+    if (snap.telegraphs.length > 0 || overlay.localRole === 'DIRECTOR') {
+      this.drawKeepExclusionRing(ctx, now);
+    }
+
+    // 3. Active Frenzy zones & Telegraphs (ground layer)
+    this.drawFrenzyZones(ctx, snap, now);
+    this.drawTelegraphs(ctx, snap, now);
+
+    // 4. Build / Director placement preview (ground layer)
+    this.drawPlacementPreview(ctx, snap, overlay);
+
+    // 5. Y-sorted 3/4 extruded entities
+    const drawList: DrawItem[] = [];
+
+    // Keep (sorted by bottom wall y = KEEP_MIN_Y + KEEP_SIZE)
+    drawList.push({
+      sortY: KEEP_MIN_Y + KEEP_SIZE,
+      draw: (c) => this.drawKeep(c, snap),
+    });
+
+    // Deployables
+    for (const dep of snap.deployables) {
+      drawList.push({
+        sortY: dep.tileY + 1,
+        draw: (c) => this.drawDeployable(c, dep, now),
+      });
+    }
+
+    // Defenders
+    for (const def of interpDefenders) {
+      drawList.push({
+        sortY: def.y + def.radius,
+        draw: (c) => this.drawDefender(c, def, def.id === overlay.localEntityId, now),
+      });
+    }
+
+    // Zombies
+    for (const z of interpZombies) {
+      drawList.push({
+        sortY: z.y + z.radius,
+        draw: (c) => this.drawZombie(c, z),
+      });
+    }
+
+    drawList.sort((a, b) => a.sortY - b.sortY);
+    for (const item of drawList) {
+      item.draw(ctx);
+    }
+
+    // 6. Combat VFX (Slashes, Explosions, Turret Tracers)
+    this.drawEvents(ctx, snap);
+
+    ctx.restore();
+
+    // 7. Screen-space Off-screen Keep Arrow
+    this.drawOffscreenKeepArrow(ctx, snap, width, height);
+  }
+
+  private drawArenaGround(ctx: CanvasRenderingContext2D): void {
+    // Base arena floor
+    ctx.fillStyle = '#1f2631';
+    ctx.fillRect(0, 0, ARENA_WIDTH, ARENA_HEIGHT);
+
+    // Subtle tile checkerboard accents
+    ctx.fillStyle = '#232b37';
+    for (let y = 0; y < ARENA_HEIGHT; y++) {
+      for (let x = (y % 2); x < ARENA_WIDTH; x += 2) {
+        ctx.fillRect(x, y, 1, 1);
+      }
+    }
+
+    // Crisp tactical grid lines
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+    ctx.lineWidth = 0.04;
+    ctx.beginPath();
+    for (let x = 0; x <= ARENA_WIDTH; x++) {
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, ARENA_HEIGHT);
+    }
+    for (let y = 0; y <= ARENA_HEIGHT; y++) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(ARENA_WIDTH, y);
+    }
+    ctx.stroke();
+
+    // Arena border extrusion frame
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 0.2;
+    ctx.strokeRect(0, 0, ARENA_WIDTH, ARENA_HEIGHT);
+  }
+
+  private drawKeepExclusionRing(ctx: CanvasRenderingContext2D, now: number): void {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(248, 113, 113, 0.42)';
+    ctx.lineWidth = 0.08;
+    ctx.setLineDash([0.45, 0.35]);
+    ctx.lineDashOffset = -(now * 0.002);
+    ctx.beginPath();
+    ctx.arc(KEEP_CENTER_X, KEEP_CENTER_Y, KEEP_EXCLUSION_RADIUS, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawFrenzyZones(ctx: CanvasRenderingContext2D, snap: MatchSnapshot, now: number): void {
+    for (const zone of snap.frenzyZones) {
+      const pulse = 0.5 + 0.5 * Math.sin(now * 0.01);
+      ctx.save();
+      ctx.fillStyle = `rgba(192, 38, 211, ${0.14 + pulse * 0.08})`;
+      ctx.beginPath();
+      ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(232, 121, 249, 0.8)';
+      ctx.lineWidth = 0.1;
+      ctx.beginPath();
+      ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Remaining duration inner arc
+      const ratio = clamp(zone.remaining / zone.duration, 0, 1);
+      ctx.strokeStyle = 'rgba(240, 171, 252, 0.9)';
+      ctx.lineWidth = 0.14;
+      ctx.beginPath();
+      ctx.arc(zone.x, zone.y, zone.radius - 0.18, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ratio);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  private drawTelegraphs(ctx: CanvasRenderingContext2D, snap: MatchSnapshot, now: number): void {
+    for (const tel of snap.telegraphs) {
+      ctx.save();
+      const progress = tel.spawningActive
+        ? 1
+        : clamp(1 - tel.remaining / Math.max(0.01, tel.duration), 0, 1);
+
+      const isFrenzy = tel.kind === 'FRENZY';
+      const isHorde = tel.kind === 'HORDE_12';
+      const strokeColor = isFrenzy
+        ? 'rgba(217, 70, 239, 0.95)'
+        : isHorde
+          ? 'rgba(239, 68, 68, 0.95)'
+          : 'rgba(249, 115, 22, 0.9)';
+      const fillColor = isFrenzy
+        ? 'rgba(192, 38, 211, 0.18)'
+        : isHorde
+          ? 'rgba(220, 38, 38, 0.22)'
+          : 'rgba(249, 115, 22, 0.16)';
+
+      // Outer ring
+      ctx.fillStyle = fillColor;
+      ctx.beginPath();
+      ctx.arc(tel.x, tel.y, tel.radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 0.1;
+      ctx.beginPath();
+      ctx.arc(tel.x, tel.y, tel.radius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Expanding fill indicator
+      ctx.fillStyle = strokeColor.replace('0.95', '0.28').replace('0.9', '0.26');
+      ctx.beginPath();
+      ctx.arc(tel.x, tel.y, tel.radius * progress, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Distinct telegraph signatures
+      if (tel.kind === 'PACK_5') {
+        ctx.fillStyle = '#fdba74';
+        for (let k = 0; k < 5; k++) {
+          const ang = (k / 5) * Math.PI * 2 + now * 0.002;
+          const px = tel.x + Math.cos(ang) * (tel.radius * 0.55);
+          const py = tel.y + Math.sin(ang) * (tel.radius * 0.55);
+          ctx.beginPath();
+          ctx.arc(px, py, 0.14, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (tel.kind === 'HORDE_12') {
+        ctx.strokeStyle = tel.spawningActive ? '#fef08a' : '#fca5a5';
+        ctx.lineWidth = 0.09;
+        ctx.setLineDash([0.35, 0.25]);
+        ctx.lineDashOffset = -(now * 0.004);
+        ctx.beginPath();
+        ctx.arc(tel.x, tel.y, tel.radius * 0.65, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawPlacementPreview(
+    ctx: CanvasRenderingContext2D,
+    snap: MatchSnapshot,
+    overlay: RenderOverlayState,
+  ): void {
+    if (!overlay.pointerActive) return;
+
+    const fakeMatch = snap as unknown as MatchState;
+
+    if (overlay.localRole === 'DEFENDER' && overlay.selectedBuild && overlay.localEntityId) {
+      const def = snap.defenders.find((d) => d.id === overlay.localEntityId);
+      if (!def) return;
+      const tileX = Math.floor(overlay.pointerWorldX);
+      const tileY = Math.floor(overlay.pointerWorldY);
+      const check = validateBuildPlacement(fakeMatch, def, overlay.selectedBuild, tileX, tileY);
+
+      ctx.save();
+      ctx.fillStyle = check.ok ? 'rgba(52, 211, 153, 0.3)' : 'rgba(239, 68, 68, 0.3)';
+      ctx.strokeStyle = check.ok ? '#34d399' : '#ef4444';
+      ctx.lineWidth = 0.08;
+      ctx.fillRect(tileX, tileY, 1, 1);
+      ctx.strokeRect(tileX, tileY, 1, 1);
+
+      if (overlay.selectedBuild === 'TURRET') {
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+        ctx.setLineDash([0.3, 0.25]);
+        ctx.beginPath();
+        ctx.arc(tileX + 0.5, tileY + 0.5, DEPLOYABLE_CONFIG.TURRET.range, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (overlay.selectedBuild === 'BARREL') {
+        ctx.strokeStyle = 'rgba(251, 146, 60, 0.4)';
+        ctx.setLineDash([0.25, 0.2]);
+        ctx.beginPath();
+        ctx.arc(tileX + 0.5, tileY + 0.5, DEPLOYABLE_CONFIG.BARREL.explosionRadius, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (overlay.localRole === 'DIRECTOR' && overlay.selectedCast && overlay.localEntityId) {
+      const castCfg = DIRECTOR_CAST_CONFIG[overlay.selectedCast];
+      const check = validateDirectorCast(
+        fakeMatch,
+        overlay.localEntityId,
+        overlay.selectedCast,
+        overlay.pointerWorldX,
+        overlay.pointerWorldY,
+      );
+
+      ctx.save();
+      ctx.fillStyle = check.ok ? 'rgba(168, 85, 247, 0.18)' : 'rgba(239, 68, 68, 0.18)';
+      ctx.strokeStyle = check.ok ? '#c084fc' : '#ef4444';
+      ctx.lineWidth = 0.09;
+      ctx.setLineDash([0.3, 0.2]);
+      ctx.beginPath();
+      ctx.arc(overlay.pointerWorldX, overlay.pointerWorldY, castCfg.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Highlight surcharge ring if within 3 tiles of a defender
+      if (check.surcharge) {
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = 'bold 0.45px ui-sans-serif, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`+10 DREAD (${check.cost})`, overlay.pointerWorldX, overlay.pointerWorldY - castCfg.radius - 0.3);
+      }
+
+      // Draw faint 3-tile surcharge circles around living defenders for Director clarity
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.22)';
+      ctx.lineWidth = 0.05;
+      ctx.setLineDash([0.2, 0.2]);
+      for (const def of snap.defenders) {
+        if (def.downed) continue;
+        ctx.beginPath();
+        ctx.arc(def.x, def.y, DIRECTOR_NEAR_DEFENDER_RADIUS, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  /** Draw extruded 3/4 box (visible front face + elevated top face + ground shadow). */
+  private drawExtrudedBox(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    height: number,
+    topColor: string,
+    frontColor: string,
+    outlineColor?: string,
+  ): void {
+    // Ground drop shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
+    ctx.fillRect(x + 0.08, y + 0.12, w, h);
+
+    // Front extruded face
+    ctx.fillStyle = frontColor;
+    ctx.fillRect(x, y + h - height, w, height);
+
+    // Elevated top face
+    ctx.fillStyle = topColor;
+    ctx.fillRect(x, y - height, w, h);
+
+    if (outlineColor) {
+      ctx.strokeStyle = outlineColor;
+      ctx.lineWidth = 0.05;
+      ctx.strokeRect(x, y - height, w, h);
+    }
+  }
+
+  private drawKeep(ctx: CanvasRenderingContext2D, snap: MatchSnapshot): void {
+    const x = KEEP_MIN_X;
+    const y = KEEP_MIN_Y;
+    const size = KEEP_SIZE;
+    const hpRatio = clamp(snap.keep.hp / Math.max(1, snap.keep.maxHp), 0, 1);
+
+    const topColor = hpRatio > 0.35 ? '#5c6f89' : '#7f4f5a';
+    const frontColor = hpRatio > 0.35 ? '#364355' : '#4f2c35';
+
+    // Outer Keep block
+    this.drawExtrudedBox(ctx, x, y, size, size, 0.9, topColor, frontColor, '#94a3b8');
+
+    // Inner Keep citadel turret roof
+    this.drawExtrudedBox(ctx, x + 0.75, y + 0.75 - 0.9, size - 1.5, size - 1.5, 0.45, '#7c92af', '#475569');
+
+    // Center crystal/banner core
+    ctx.fillStyle = hpRatio > 0.35 ? '#38bdf8' : '#f87171';
+    ctx.beginPath();
+    ctx.arc(KEEP_CENTER_X, KEEP_CENTER_Y - 1.35, 0.45, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Keep HP bar
+    this.drawWorldBar(ctx, KEEP_CENTER_X - 1.8, y - 1.65, 3.6, 0.28, hpRatio, '#38bdf8');
+  }
+
+  private drawDeployable(ctx: CanvasRenderingContext2D, dep: DeployableState, now: number): void {
+    const x = dep.tileX + 0.08;
+    const y = dep.tileY + 0.08;
+    const w = 0.84;
+    const h = 0.84;
+
+    if (dep.kind === 'BARRICADE') {
+      this.drawExtrudedBox(ctx, x, y, w, h, 0.45, '#c08a4b', '#7c5328', '#e2b77d');
+      // Cross-brace lines
+      ctx.strokeStyle = '#5c3c1b';
+      ctx.lineWidth = 0.06;
+      ctx.beginPath();
+      ctx.moveTo(x + 0.1, y - 0.45 + 0.1);
+      ctx.lineTo(x + w - 0.1, y - 0.45 + h - 0.1);
+      ctx.moveTo(x + w - 0.1, y - 0.45 + 0.1);
+      ctx.lineTo(x + 0.1, y - 0.45 + h - 0.1);
+      ctx.stroke();
+
+      if (dep.hp < dep.maxHp) {
+        this.drawWorldBar(ctx, dep.tileX + 0.1, dep.tileY - 0.7, 0.8, 0.14, dep.hp / dep.maxHp, '#f59e0b');
+      }
+      return;
+    }
+
+    if (dep.kind === 'BARREL') {
+      // Barrel fuse telegraph (flash + shrinking ring)
+      if (dep.fusing) {
+        const ratio = clamp(dep.fuseTimer / DEPLOYABLE_CONFIG.BARREL.fuseDuration, 0, 1);
+        const blastR = DEPLOYABLE_CONFIG.BARREL.explosionRadius;
+        ctx.save();
+        ctx.fillStyle = 'rgba(251, 146, 60, 0.18)';
+        ctx.beginPath();
+        ctx.arc(dep.x, dep.y, blastR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Outer blast border
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+        ctx.lineWidth = 0.08;
+        ctx.beginPath();
+        ctx.arc(dep.x, dep.y, blastR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Shrinking fuse ring
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 0.12;
+        ctx.beginPath();
+        ctx.arc(dep.x, dep.y, Math.max(0.2, blastR * ratio), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      const flash = dep.fusing && Math.floor(now / 55) % 2 === 0;
+      const topColor = flash ? '#fef08a' : '#ef4444';
+      const frontColor = flash ? '#f97316' : '#991b1b';
+
+      // Ground shadow
+      ctx.fillStyle = 'rgba(0,0,0,0.32)';
+      ctx.beginPath();
+      ctx.ellipse(dep.x, dep.y + 0.08, 0.36, 0.28, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Cylinder extrusion
+      ctx.fillStyle = frontColor;
+      ctx.fillRect(dep.x - 0.34, dep.y - 0.42, 0.68, 0.46);
+      ctx.beginPath();
+      ctx.ellipse(dep.x, dep.y + 0.04, 0.34, 0.24, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = topColor;
+      ctx.beginPath();
+      ctx.ellipse(dep.x, dep.y - 0.42, 0.34, 0.24, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fecaca';
+      ctx.lineWidth = 0.05;
+      ctx.stroke();
+      return;
+    }
+
+    if (dep.kind === 'TURRET') {
+      this.drawExtrudedBox(ctx, x + 0.05, y + 0.05, w - 0.1, h - 0.1, 0.35, '#475569', '#293548', '#94a3b8');
+
+      // Rotating turret head & barrel
+      ctx.save();
+      ctx.translate(dep.x, dep.y - 0.38);
+      ctx.rotate(dep.aimAngle);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(0, -0.1, 0.52, 0.2);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(0, 0, 0.24, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      if (dep.hp < dep.maxHp) {
+        this.drawWorldBar(ctx, dep.tileX + 0.1, dep.tileY - 0.65, 0.8, 0.14, dep.hp / dep.maxHp, '#38bdf8');
+      }
+    }
+  }
+
+  private drawDefender(
+    ctx: CanvasRenderingContext2D,
+    def: DefenderState,
+    isLocal: boolean,
+    now: number,
+  ): void {
+    const r = def.radius;
+    const height = def.downed ? 0.15 : 0.65;
+    const invulnFlash = def.invulnTimer > 0 && Math.floor(now / 40) % 2 === 0;
+
+    const topColor = def.downed
+      ? '#64748b'
+      : invulnFlash
+        ? '#e0f2fe'
+        : isLocal
+          ? '#38bdf8'
+          : '#34d399';
+    const frontColor = def.downed
+      ? '#334155'
+      : isLocal
+        ? '#0284c7'
+        : '#059669';
+
+    // Ground shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+    ctx.beginPath();
+    ctx.ellipse(def.x, def.y + 0.08, r * 1.1, r * 0.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Extruded defender body
+    this.drawExtrudedBox(ctx, def.x - r, def.y - r, r * 2, r * 2, height, topColor, frontColor, '#f8fafc');
+
+    if (!def.downed) {
+      // Sword blade visual scaled by Sword Tier (T1 / T2 / T3)
+      const bladeLen = def.swordTier === 3 ? 1.05 : def.swordTier === 2 ? 0.82 : 0.62;
+      const bladeWidth = def.swordTier === 3 ? 0.2 : def.swordTier === 2 ? 0.15 : 0.11;
+      const bladeColor = def.swordTier === 3 ? '#fb923c' : def.swordTier === 2 ? '#facc15' : '#e2e8f0';
+
+      ctx.save();
+      ctx.translate(def.x, def.y - height * 0.7);
+      ctx.rotate(def.facingAngle);
+      ctx.fillStyle = bladeColor;
+      ctx.fillRect(r * 0.7, -bladeWidth * 0.5, bladeLen, bladeWidth);
+      ctx.restore();
+
+      // HP bar
+      this.drawWorldBar(ctx, def.x - 0.55, def.y - height - 0.68, 1.1, 0.15, def.hp / def.maxHp, '#22c55e');
+    } else {
+      // Downed revive progress ring
+      ctx.save();
+      ctx.strokeStyle = 'rgba(248, 113, 113, 0.6)';
+      ctx.lineWidth = 0.08;
+      ctx.beginPath();
+      ctx.arc(def.x, def.y, 1.5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (def.reviveProgress > 0) {
+        const revRatio = clamp(def.reviveProgress / 2.5, 0, 1);
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 0.14;
+        ctx.beginPath();
+        ctx.arc(def.x, def.y, 1.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * revRatio);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = '#fca5a5';
+      ctx.font = 'bold 0.38px ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`DOWN ${def.respawnTimer.toFixed(1)}s`, def.x, def.y - 0.75);
+      ctx.restore();
+    }
+
+    // Player name tag
+    ctx.fillStyle = def.connected ? '#e2e8f0' : '#94a3b8';
+    ctx.font = '600 0.34px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(def.connected ? def.name : `${def.name} (DC)`, def.x, def.y - height - 0.85);
+  }
+
+  private drawZombie(ctx: CanvasRenderingContext2D, z: ZombieState): void {
+    const r = z.radius;
+    const height = 0.55;
+    const staggered = z.staggerTimer > 0;
+    const topColor = staggered ? '#fef08a' : z.frenzied ? '#e11d48' : '#84cc16';
+    const frontColor = staggered ? '#ca8a04' : z.frenzied ? '#881337' : '#4d7c0f';
+
+    // Ground shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
+    ctx.beginPath();
+    ctx.ellipse(z.x, z.y + 0.06, r * 1.05, r * 0.75, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Extruded zombie body
+    this.drawExtrudedBox(
+      ctx,
+      z.x - r,
+      z.y - r,
+      r * 2,
+      r * 2,
+      height,
+      topColor,
+      frontColor,
+      z.frenzied ? '#fda4af' : '#1a2e05',
+    );
+
+    if (z.hp < z.maxHp) {
+      this.drawWorldBar(ctx, z.x - 0.45, z.y - height - 0.55, 0.9, 0.12, z.hp / z.maxHp, '#ef4444');
+    }
+  }
+
+  private drawEvents(ctx: CanvasRenderingContext2D, snap: MatchSnapshot): void {
+    for (const ev of snap.events) {
+      if (ev.kind === 'SLASH') {
+        const halfRad = ((ev.coneDeg * Math.PI) / 180) * 0.5;
+        const alpha = clamp(ev.ttl / 0.18, 0, 1);
+        const color =
+          ev.tier === 3
+            ? `rgba(251, 146, 60, ${0.42 * alpha})`
+            : ev.tier === 2
+              ? `rgba(250, 204, 21, ${0.38 * alpha})`
+              : `rgba(226, 232, 240, ${0.35 * alpha})`;
+
+        ctx.save();
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(ev.x, ev.y - 0.35);
+        ctx.arc(ev.x, ev.y - 0.35, ev.reach, ev.angle - halfRad, ev.angle + halfRad);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      } else if (ev.kind === 'EXPLOSION') {
+        const progress = clamp(1 - ev.ttl / 0.3, 0, 1);
+        const alpha = 1 - progress;
+        ctx.save();
+        ctx.fillStyle = `rgba(251, 146, 60, ${0.45 * alpha})`;
+        ctx.beginPath();
+        ctx.arc(ev.x, ev.y, ev.radius * (0.45 + 0.55 * progress), 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = `rgba(254, 240, 138, ${0.9 * alpha})`;
+        ctx.lineWidth = 0.16 * alpha;
+        ctx.beginPath();
+        ctx.arc(ev.x, ev.y, ev.radius * (0.3 + 0.7 * progress), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      } else if (ev.kind === 'TRACER') {
+        const alpha = clamp(ev.ttl / 0.14, 0, 1);
+        ctx.save();
+        ctx.strokeStyle = `rgba(56, 189, 248, ${alpha})`;
+        ctx.lineWidth = 0.1;
+        ctx.beginPath();
+        ctx.moveTo(ev.fromX, ev.fromY - 0.35);
+        ctx.lineTo(ev.toX, ev.toY - 0.3);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  private drawWorldBar(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    ratio: number,
+    color: string,
+  ): void {
+    const r = clamp(ratio, 0, 1);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = color;
+    ctx.fillRect(x + 0.03, y + 0.03, Math.max(0, (w - 0.06) * r), h - 0.06);
+  }
+
+  /** Draw directional Keep indicator pinned to viewport edge whenever Keep is off-screen. */
+  private drawOffscreenKeepArrow(
+    ctx: CanvasRenderingContext2D,
+    snap: MatchSnapshot,
+    width: number,
+    height: number,
+  ): void {
+    const keepScreen = this.worldToScreen(KEEP_CENTER_X, KEEP_CENTER_Y);
+    const pad = 42;
+    const isOffscreen =
+      keepScreen.x < pad ||
+      keepScreen.x > width - pad ||
+      keepScreen.y < pad ||
+      keepScreen.y > height - pad;
+
+    if (!isOffscreen) return;
+
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    const dx = keepScreen.x - cx;
+    const dy = keepScreen.y - cy;
+    const angle = Math.atan2(dy, dx);
+
+    const halfW = width * 0.5 - pad;
+    const halfH = height * 0.5 - pad;
+    const scaleX = Math.abs(dx) > 1e-4 ? halfW / Math.abs(dx) : Number.POSITIVE_INFINITY;
+    const scaleY = Math.abs(dy) > 1e-4 ? halfH / Math.abs(dy) : Number.POSITIVE_INFINITY;
+    const t = Math.min(scaleX, scaleY);
+
+    const ix = cx + dx * t;
+    const iy = cy + dy * t;
+    const hpPct = Math.ceil((snap.keep.hp / Math.max(1, snap.keep.maxHp)) * 100);
+    const distTiles = Math.round(Math.hypot(KEEP_CENTER_X - this.camX, KEEP_CENTER_Y - this.camY));
+
+    ctx.save();
+    ctx.translate(ix, iy);
+
+    // Arrow chevron pointing toward Keep
+    ctx.save();
+    ctx.rotate(angle);
+    ctx.fillStyle = hpPct <= 30 ? '#ef4444' : '#38bdf8';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(16, 0);
+    ctx.lineTo(-10, -10);
+    ctx.lineTo(-5, 0);
+    ctx.lineTo(-10, 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // Label pill behind arrow
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.strokeStyle = hpPct <= 30 ? '#ef4444' : '#38bdf8';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(-34, 14, 68, 22, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '700 11px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`KEEP ${hpPct}% · ${distTiles}m`, 0, 25);
+    ctx.restore();
+  }
+}

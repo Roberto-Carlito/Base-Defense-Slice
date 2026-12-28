@@ -1,0 +1,1069 @@
+// Pure deterministic simulation engine (single source of truth).
+// ZERO React, Canvas, or DOM dependencies.
+
+import {
+  ARENA_HEIGHT,
+  ARENA_WIDTH,
+  computeKeepMaxHp,
+  DASH_COOLDOWN,
+  DASH_DISTANCE,
+  DASH_DURATION,
+  DASH_IFRAMES,
+  DEFENDER_MAX_HP,
+  DEFENDER_RADIUS,
+  DEFENDER_RESPAWN_TIME,
+  DEFENDER_REVIVE_RADIUS,
+  DEFENDER_REVIVE_TIME,
+  DEFENDER_SPEED,
+  DEFENDER_STARTING_SCRAP,
+  DEPLOYABLE_CONFIG,
+  DIRECTOR_AI_THINK_MAX,
+  DIRECTOR_AI_THINK_MIN,
+  DIRECTOR_ALL_DOWN_REGEN_MULT,
+  DIRECTOR_CAST_CONFIG,
+  DIRECTOR_DREAD_DEFENDER_DOWNED,
+  DIRECTOR_DREAD_DEPLOYABLE_DESTROYED,
+  DIRECTOR_DREAD_KEEP_DAMAGE_REWARD,
+  DIRECTOR_DREAD_KEEP_DAMAGE_STEP,
+  DIRECTOR_MAX_DREAD,
+  DIRECTOR_NEAR_DEFENDER_RADIUS,
+  DIRECTOR_NEAR_DEFENDER_SURCHARGE,
+  DIRECTOR_REGEN_BASE,
+  DIRECTOR_REGEN_PER_DEFENDER,
+  DIRECTOR_REGEN_WAVE_MULT,
+  DIRECTOR_START_DREAD,
+  FIXED_DT,
+  getSwordTier,
+  KEEP_CENTER_X,
+  KEEP_CENTER_Y,
+  KEEP_EXCLUSION_RADIUS,
+  KEEP_MAX_X,
+  KEEP_MAX_Y,
+  KEEP_MIN_X,
+  KEEP_MIN_Y,
+  KEEP_SIZE,
+  PREP_DURATION,
+  SIEGE_DURATION,
+  SWORD_TIERS,
+  TOTAL_WAVES,
+  ZOMBIE_BASE_DAMAGE,
+  ZOMBIE_BASE_HP,
+  ZOMBIE_BASE_SPEED,
+  ZOMBIE_HP_WAVE_MULT,
+  ZOMBIE_KILL_SCRAP,
+  ZOMBIE_RADIUS,
+  ZOMBIE_SPEED_WAVE_MULT,
+  type ClientCommand,
+  type DefenderState,
+  type DeployableKind,
+  type DeployableState,
+  type DirectorCastKind,
+  type DirectorMode,
+  type MatchSnapshot,
+  type MatchState,
+  type SimEvent,
+  type ZombieState,
+} from '../shared/contracts.js';
+import { AI_DIRECTOR_ACTOR_ID, pickDirectorAiCommands } from './directorAi.js';
+import {
+  circleIntersectsRect,
+  clamp,
+  dist,
+  distSq,
+  resolveStaticCollisions,
+  stepZombiePathingAndCombat,
+} from './pathing.js';
+
+export { FIXED_DT };
+
+/** Deterministic xorshift32 PRNG mutating state.rngState. */
+export function nextRand(state: MatchState): number {
+  let x = state.rngState >>> 0;
+  if (x === 0) x = 0x12345678;
+  x ^= x << 13;
+  x ^= x >>> 17;
+  x ^= x << 5;
+  state.rngState = x >>> 0;
+  return state.rngState / 0x100000000;
+}
+
+function nextId(state: MatchState, prefix: string): string {
+  const id = `${prefix}_${state.nextEntityId}`;
+  state.nextEntityId += 1;
+  return id;
+}
+
+function pushEvent(state: MatchState, event: Omit<SimEvent, 'id'>): void {
+  const id = state.nextEventId;
+  state.nextEventId += 1;
+  state.events.push({ ...event, id } as SimEvent);
+}
+
+function grantDread(state: MatchState, amount: number): void {
+  state.director.dread = Math.min(state.director.maxDread, state.director.dread + amount);
+}
+
+function normalizeAngle(angle: number): number {
+  let a = angle;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+export interface CreateMatchOptions {
+  roomCode?: string;
+  seed?: number;
+  directorMode?: DirectorMode;
+}
+
+/** Create a fresh match starting at Wave 1 PREP (0:20). */
+export function createMatch(options: CreateMatchOptions = {}): MatchState {
+  const roomCode = options.roomCode ?? 'LOCAL';
+  const seed = (options.seed ?? 0x5eed1234) >>> 0;
+  const directorMode = options.directorMode ?? 'AI';
+  const initialKeepHp = computeKeepMaxHp(1);
+
+  return {
+    roomCode,
+    tick: 0,
+    time: 0,
+    wave: 1,
+    phase: 'PREP',
+    phaseTimer: PREP_DURATION,
+    winner: null,
+    keep: {
+      x: KEEP_CENTER_X,
+      y: KEEP_CENTER_Y,
+      size: KEEP_SIZE,
+      hp: initialKeepHp,
+      maxHp: initialKeepHp,
+      damageAccum: 0,
+    },
+    defenders: [],
+    zombies: [],
+    deployables: [],
+    telegraphs: [],
+    frenzyZones: [],
+    director: {
+      mode: directorMode,
+      controllerId: null,
+      dread: DIRECTOR_START_DREAD,
+      maxDread: DIRECTOR_MAX_DREAD,
+      frenzyCooldown: 0,
+      aiThinkTimer: 1.5,
+      castsCount: 0,
+    },
+    events: [],
+    commandQueue: [],
+    nextEntityId: 1,
+    nextEventId: 1,
+    rngState: seed === 0 ? 1 : seed,
+  };
+}
+
+/** Spawn offset around the Keep for defenders so teammates don't stack on top of each other. */
+function getDefenderSpawnPos(index: number): { x: number; y: number } {
+  const offsets = [
+    { x: 0, y: 3.2 },
+    { x: 0, y: -3.2 },
+    { x: 3.2, y: 0 },
+    { x: -3.2, y: 0 },
+    { x: 2.5, y: 2.5 },
+    { x: -2.5, y: 2.5 },
+    { x: 2.5, y: -2.5 },
+    { x: -2.5, y: -2.5 },
+  ];
+  const off = offsets[index % offsets.length];
+  return {
+    x: KEEP_CENTER_X + off.x,
+    y: KEEP_CENTER_Y + off.y,
+  };
+}
+
+/** Add a Defender to the match and scale Keep Max HP to 1000 + 250 * (activeDefenders - 1). */
+export function addDefender(state: MatchState, id: string, name: string): DefenderState {
+  const existing = state.defenders.find((d) => d.id === id);
+  if (existing) {
+    existing.connected = true;
+    existing.name = name || existing.name;
+    return existing;
+  }
+
+  const spawn = getDefenderSpawnPos(state.defenders.length);
+  const defender: DefenderState = {
+    id,
+    name: name || `Hero ${state.defenders.length + 1}`,
+    x: spawn.x,
+    y: spawn.y,
+    radius: DEFENDER_RADIUS,
+    hp: DEFENDER_MAX_HP,
+    maxHp: DEFENDER_MAX_HP,
+    scrap: DEFENDER_STARTING_SCRAP,
+    combo: 0,
+    swordTier: 1,
+    facingAngle: 0,
+    moveX: 0,
+    moveY: 0,
+    manualAim: false,
+    aimAngle: 0,
+    manualAttack: false,
+    attackCooldown: 0,
+    dashCooldown: 0,
+    dashTimer: 0,
+    dashDirX: 1,
+    dashDirY: 0,
+    invulnTimer: 0,
+    downed: false,
+    respawnTimer: 0,
+    reviveProgress: 0,
+    connected: true,
+    kills: 0,
+  };
+
+  state.defenders.push(defender);
+
+  // Recalculate Keep Max HP: 1000 + 250 * (activeDefenders - 1)
+  const newMaxHp = computeKeepMaxHp(state.defenders.length);
+  if (newMaxHp > state.keep.maxHp) {
+    const diff = newMaxHp - state.keep.maxHp;
+    state.keep.maxHp = newMaxHp;
+    if (state.keep.hp > 0) {
+      state.keep.hp = Math.min(state.keep.maxHp, state.keep.hp + diff);
+    }
+  }
+
+  return defender;
+}
+
+/** Switch Director between AI and HUMAN control (admin swap hook). */
+export function setDirectorMode(
+  state: MatchState,
+  mode: DirectorMode,
+  controllerId: string | null = null,
+): void {
+  state.director.mode = mode;
+  state.director.controllerId = mode === 'HUMAN' ? controllerId : null;
+}
+
+/** Enqueue a ClientCommand (from a Defender, Human Director, or AI Director). */
+export function enqueueCommand(state: MatchState, command: ClientCommand): void {
+  state.commandQueue.push(command);
+}
+
+/** Pure validation for Deployable placement (shared by sim & client preview). */
+export function validateBuildPlacement(
+  state: MatchState,
+  defender: DefenderState,
+  kind: DeployableKind,
+  tileX: number,
+  tileY: number,
+): { ok: boolean; reason?: string } {
+  if (defender.downed) {
+    return { ok: false, reason: 'Defender is downed' };
+  }
+
+  const cfg = DEPLOYABLE_CONFIG[kind];
+  if (defender.scrap < cfg.cost) {
+    return { ok: false, reason: 'Insufficient Scrap' };
+  }
+
+  if (!Number.isInteger(tileX) || !Number.isInteger(tileY)) {
+    return { ok: false, reason: 'Invalid tile coordinates' };
+  }
+
+  if (tileX < 0 || tileX >= ARENA_WIDTH || tileY < 0 || tileY >= ARENA_HEIGHT) {
+    return { ok: false, reason: 'Out of arena bounds' };
+  }
+
+  // Max 2 turrets per defender
+  if (kind === 'TURRET') {
+    const ownedTurrets = state.deployables.filter(
+      (dep) => dep.hp > 0 && dep.kind === 'TURRET' && dep.ownerId === defender.id,
+    ).length;
+    if (ownedTurrets >= DEPLOYABLE_CONFIG.TURRET.maxPerDefender) {
+      return { ok: false, reason: 'Max 2 Turrets per defender' };
+    }
+  }
+
+  // Reject build on Keep footprint [22..26, 14..18]
+  if (tileX >= KEEP_MIN_X && tileX < KEEP_MAX_X && tileY >= KEEP_MIN_Y && tileY < KEEP_MAX_Y) {
+    return { ok: false, reason: 'Cannot build on Keep' };
+  }
+
+  // Reject build on existing deployable
+  for (const dep of state.deployables) {
+    if (dep.hp > 0 && dep.tileX === tileX && dep.tileY === tileY) {
+      return { ok: false, reason: 'Tile occupied by deployable' };
+    }
+  }
+
+  // Reject build on active telegraphs
+  for (const tel of state.telegraphs) {
+    if (circleIntersectsRect(tel.x, tel.y, tel.radius, tileX, tileY, tileX + 1, tileY + 1)) {
+      return { ok: false, reason: 'Cannot build on active telegraph' };
+    }
+  }
+
+  // Reject build on unit colliders (defenders and zombies)
+  for (const def of state.defenders) {
+    if (circleIntersectsRect(def.x, def.y, def.radius, tileX, tileY, tileX + 1, tileY + 1)) {
+      return { ok: false, reason: 'Tile overlaps defender' };
+    }
+  }
+  for (const z of state.zombies) {
+    if (z.hp > 0 && circleIntersectsRect(z.x, z.y, z.radius, tileX, tileY, tileX + 1, tileY + 1)) {
+      return { ok: false, reason: 'Tile overlaps zombie' };
+    }
+  }
+
+  return { ok: true };
+}
+
+/** Pure validation for DIR_CAST commands (identical for AI Director and Human Admin). */
+export function validateDirectorCast(
+  state: MatchState,
+  actorId: string,
+  cast: DirectorCastKind,
+  x: number,
+  y: number,
+): { ok: boolean; cost: number; surcharge: boolean; reason?: string } {
+  const baseCfg = DIRECTOR_CAST_CONFIG[cast];
+  if (!baseCfg) {
+    return { ok: false, cost: 0, surcharge: false, reason: 'Unknown cast type' };
+  }
+
+  if (state.phase !== 'SIEGE') {
+    return { ok: false, cost: baseCfg.cost, surcharge: false, reason: 'Director locked outside SIEGE' };
+  }
+
+  // Verify controller authority
+  if (state.director.mode === 'AI') {
+    if (actorId !== AI_DIRECTOR_ACTOR_ID) {
+      return { ok: false, cost: baseCfg.cost, surcharge: false, reason: 'Director is in AI mode' };
+    }
+  } else {
+    if (state.director.controllerId && actorId !== state.director.controllerId) {
+      return { ok: false, cost: baseCfg.cost, surcharge: false, reason: 'Not active Human Director' };
+    }
+  }
+
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    return { ok: false, cost: baseCfg.cost, surcharge: false, reason: 'Invalid coordinates' };
+  }
+
+  // Must be inside arena
+  if (x < 0.5 || x > ARENA_WIDTH - 0.5 || y < 0.5 || y > ARENA_HEIGHT - 0.5) {
+    return { ok: false, cost: baseCfg.cost, surcharge: false, reason: 'Outside arena bounds' };
+  }
+
+  // Must be outside the 6-tile Keep exclusion zone
+  const distFromKeep = dist(x, y, KEEP_CENTER_X, KEEP_CENTER_Y);
+  if (distFromKeep < KEEP_EXCLUSION_RADIUS) {
+    return { ok: false, cost: baseCfg.cost, surcharge: false, reason: 'Inside Keep exclusion zone' };
+  }
+
+  // Frenzy cooldown check
+  if (cast === 'FRENZY' && state.director.frenzyCooldown > 0) {
+    return { ok: false, cost: baseCfg.cost, surcharge: false, reason: 'Frenzy on cooldown' };
+  }
+
+  // +10 Dread surcharge if within 3 tiles of any living defender
+  let surcharge = false;
+  const nearR2 = DIRECTOR_NEAR_DEFENDER_RADIUS * DIRECTOR_NEAR_DEFENDER_RADIUS;
+  for (const def of state.defenders) {
+    if (!def.downed && distSq(x, y, def.x, def.y) <= nearR2) {
+      surcharge = true;
+      break;
+    }
+  }
+
+  const totalCost = baseCfg.cost + (surcharge ? DIRECTOR_NEAR_DEFENDER_SURCHARGE : 0);
+  if (state.director.dread < totalCost) {
+    return { ok: false, cost: totalCost, surcharge, reason: 'Insufficient Dread' };
+  }
+
+  return { ok: true, cost: totalCost, surcharge };
+}
+
+function spawnZombie(state: MatchState, x: number, y: number): ZombieState {
+  const waveIdx = clamp(state.wave - 1, 0, TOTAL_WAVES - 1);
+  const hp = Math.round(ZOMBIE_BASE_HP * ZOMBIE_HP_WAVE_MULT[waveIdx]);
+  const speed = ZOMBIE_BASE_SPEED * ZOMBIE_SPEED_WAVE_MULT[waveIdx];
+
+  // Ensure spawned zombie starts outside Keep exclusion zone and inside arena bounds
+  const pos = { x: clamp(x, ZOMBIE_RADIUS, ARENA_WIDTH - ZOMBIE_RADIUS), y: clamp(y, ZOMBIE_RADIUS, ARENA_HEIGHT - ZOMBIE_RADIUS) };
+  const dKeep = dist(pos.x, pos.y, KEEP_CENTER_X, KEEP_CENTER_Y);
+  if (dKeep < KEEP_EXCLUSION_RADIUS) {
+    const angle = dKeep > 1e-5 ? Math.atan2(pos.y - KEEP_CENTER_Y, pos.x - KEEP_CENTER_X) : 0;
+    pos.x = clamp(KEEP_CENTER_X + Math.cos(angle) * (KEEP_EXCLUSION_RADIUS + 0.1), ZOMBIE_RADIUS, ARENA_WIDTH - ZOMBIE_RADIUS);
+    pos.y = clamp(KEEP_CENTER_Y + Math.sin(angle) * (KEEP_EXCLUSION_RADIUS + 0.1), ZOMBIE_RADIUS, ARENA_HEIGHT - ZOMBIE_RADIUS);
+  }
+  resolveStaticCollisions(pos, ZOMBIE_RADIUS, state.deployables);
+
+  const zombie: ZombieState = {
+    id: nextId(state, 'z'),
+    x: pos.x,
+    y: pos.y,
+    radius: ZOMBIE_RADIUS,
+    hp,
+    maxHp: hp,
+    speed,
+    damage: ZOMBIE_BASE_DAMAGE,
+    attackCooldown: 0,
+    staggerTimer: 0,
+    frenzied: false,
+    facingAngle: Math.atan2(KEEP_CENTER_Y - pos.y, KEEP_CENTER_X - pos.x),
+  };
+  state.zombies.push(zombie);
+  return zombie;
+}
+
+function awardKillScrap(state: MatchState, killerId: string): void {
+  const killer = state.defenders.find((d) => d.id === killerId);
+  if (killer) {
+    killer.scrap += ZOMBIE_KILL_SCRAP;
+    killer.kills += 1;
+  }
+}
+
+function damageDefender(state: MatchState, defender: DefenderState, damage: number): void {
+  if (defender.downed || defender.invulnTimer > 0) return;
+  defender.hp = Math.max(0, defender.hp - damage);
+  if (defender.hp <= 0) {
+    defender.downed = true;
+    defender.respawnTimer = DEFENDER_RESPAWN_TIME;
+    defender.reviveProgress = 0;
+    defender.combo = 0;
+    defender.swordTier = 1;
+    defender.dashTimer = 0;
+    grantDread(state, DIRECTOR_DREAD_DEFENDER_DOWNED);
+  }
+}
+
+function damageKeep(state: MatchState, damage: number): void {
+  if (state.keep.hp <= 0) return;
+  const applied = Math.min(state.keep.hp, damage);
+  state.keep.hp -= applied;
+  state.keep.damageAccum += applied;
+  while (state.keep.damageAccum >= DIRECTOR_DREAD_KEEP_DAMAGE_STEP) {
+    state.keep.damageAccum -= DIRECTOR_DREAD_KEEP_DAMAGE_STEP;
+    grantDread(state, DIRECTOR_DREAD_KEEP_DAMAGE_REWARD);
+  }
+}
+
+function damageDeployableByZombie(state: MatchState, deployable: DeployableState, damage: number): void {
+  if (deployable.hp <= 0) return;
+  deployable.hp -= damage;
+  if (deployable.hp <= 0) {
+    deployable.hp = 0;
+    grantDread(state, DIRECTOR_DREAD_DEPLOYABLE_DESTROYED);
+  }
+}
+
+/**
+ * Chain-detonate a barrel using a visited-Set cycle guard so overlapping/circular clusters
+ * always terminate cleanly in O(N) with zero infinite loops.
+ * No friendly fire: defenders receive radial pushback only.
+ */
+function detonateBarrelChain(state: MatchState, initialBarrel: DeployableState): void {
+  const visited = new Set<string>();
+  const queue: DeployableState[] = [initialBarrel];
+  visited.add(initialBarrel.id);
+
+  const radius = DEPLOYABLE_CONFIG.BARREL.explosionRadius;
+  const radiusSq = radius * radius;
+  const damage = DEPLOYABLE_CONFIG.BARREL.explosionDamage;
+  const pushDist = DEPLOYABLE_CONFIG.BARREL.defenderPushback;
+
+  while (queue.length > 0) {
+    const barrel = queue.shift()!;
+    barrel.hp = 0;
+    barrel.fusing = false;
+    barrel.fuseTimer = 0;
+
+    pushEvent(state, {
+      kind: 'EXPLOSION',
+      x: barrel.x,
+      y: barrel.y,
+      radius,
+      ttl: 0.3,
+    });
+
+    // Damage zombies in 2.5-tile blast radius
+    for (const z of state.zombies) {
+      if (z.hp <= 0) continue;
+      const d = dist(barrel.x, barrel.y, z.x, z.y);
+      if (d <= radius + z.radius) {
+        z.hp -= damage;
+        if (z.hp <= 0) {
+          z.hp = 0;
+          awardKillScrap(state, barrel.ownerId);
+        }
+      }
+    }
+
+    // Pushback defenders (NO friendly fire damage)
+    for (const def of state.defenders) {
+      if (def.downed) continue;
+      const dx = def.x - barrel.x;
+      const dy = def.y - barrel.y;
+      const d = Math.hypot(dx, dy);
+      if (d <= radius + def.radius) {
+        const nx = d > 1e-5 ? dx / d : 1;
+        const ny = d > 1e-5 ? dy / d : 0;
+        const factor = clamp(1 - d / (radius + def.radius + 0.5), 0.35, 1.0);
+        const pos = {
+          x: def.x + nx * pushDist * factor,
+          y: def.y + ny * pushDist * factor,
+        };
+        resolveStaticCollisions(pos, def.radius, state.deployables);
+        def.x = pos.x;
+        def.y = pos.y;
+      }
+    }
+
+    // Chain-detonate nearby unvisited barrels within 2.5 tiles
+    for (const other of state.deployables) {
+      if (other.kind !== 'BARREL' || other.hp <= 0) continue;
+      if (visited.has(other.id)) continue;
+      if (distSq(barrel.x, barrel.y, other.x, other.y) <= radiusSq) {
+        visited.add(other.id);
+        queue.push(other);
+      }
+    }
+  }
+}
+
+/** Execute a defender's sword swing (hitting zombies in cone + igniting barrels in cone). */
+function performSwordSwing(state: MatchState, defender: DefenderState, swingAngle: number): void {
+  const spec = SWORD_TIERS[defender.swordTier];
+  const halfConeRad = ((spec.coneDeg * Math.PI) / 180) * 0.5;
+
+  defender.facingAngle = swingAngle;
+  defender.attackCooldown = 1 / spec.attacksPerSecond;
+
+  pushEvent(state, {
+    kind: 'SLASH',
+    x: defender.x,
+    y: defender.y,
+    angle: swingAngle,
+    coneDeg: spec.coneDeg,
+    reach: spec.reach,
+    tier: defender.swordTier,
+    ttl: 0.18,
+  });
+
+  // 1. Gather living zombies inside sword reach & cone, sorted nearest-first for T1 maxHits cap
+  const candidates: Array<{ zombie: ZombieState; distance: number }> = [];
+  for (const z of state.zombies) {
+    if (z.hp <= 0) continue;
+    const dx = z.x - defender.x;
+    const dy = z.y - defender.y;
+    const d = Math.hypot(dx, dy);
+    if (d > spec.reach + z.radius) continue;
+
+    if (d > 1e-4) {
+      const ang = Math.atan2(dy, dx);
+      const diff = Math.abs(normalizeAngle(ang - swingAngle));
+      if (diff > halfConeRad) continue;
+    }
+    candidates.push({ zombie: z, distance: d });
+  }
+
+  candidates.sort((a, b) => a.distance - b.distance);
+  const hitsToApply = Number.isFinite(spec.maxHits) ? candidates.slice(0, spec.maxHits) : candidates;
+
+  for (const { zombie } of hitsToApply) {
+    zombie.hp -= spec.damage;
+
+    // Knockback away from defender
+    const dx = zombie.x - defender.x;
+    const dy = zombie.y - defender.y;
+    const d = Math.hypot(dx, dy);
+    const nx = d > 1e-5 ? dx / d : Math.cos(swingAngle);
+    const ny = d > 1e-5 ? dy / d : Math.sin(swingAngle);
+    const pos = {
+      x: zombie.x + nx * spec.knockback,
+      y: zombie.y + ny * spec.knockback,
+    };
+    resolveStaticCollisions(pos, zombie.radius, state.deployables);
+    zombie.x = pos.x;
+    zombie.y = pos.y;
+
+    // T3 Greatsword stagger
+    if (spec.staggerDuration > 0) {
+      zombie.staggerTimer = Math.max(zombie.staggerTimer, spec.staggerDuration);
+    }
+
+    // Increment combo & refresh sword tier
+    defender.combo += 1;
+    defender.swordTier = getSwordTier(defender.combo);
+
+    if (zombie.hp <= 0) {
+      zombie.hp = 0;
+      awardKillScrap(state, defender.id);
+    }
+  }
+
+  // 2. Ignite barrels inside sword cone (starts 0.4s fuse telegraph)
+  for (const dep of state.deployables) {
+    if (dep.kind !== 'BARREL' || dep.hp <= 0 || dep.fusing) continue;
+    const dx = dep.x - defender.x;
+    const dy = dep.y - defender.y;
+    const d = Math.hypot(dx, dy);
+    if (d > spec.reach + 0.5) continue;
+
+    if (d > 1e-4) {
+      const ang = Math.atan2(dy, dx);
+      const diff = Math.abs(normalizeAngle(ang - swingAngle));
+      if (diff > halfConeRad) continue;
+    }
+
+    dep.fusing = true;
+    dep.fuseTimer = DEPLOYABLE_CONFIG.BARREL.fuseDuration;
+  }
+}
+
+// ============================================================================
+// FIXED 7-STEP TICK PIPELINE inside stepMatch()
+// ============================================================================
+
+/** Step 1: Advance clocks, regenerate Director Dread, and let AI Director emit DIR_CAST commands. */
+function step1ClockDreadAndDirectorAi(state: MatchState, dt: number): void {
+  state.tick += 1;
+  state.time += dt;
+  state.phaseTimer = Math.max(0, state.phaseTimer - dt);
+
+  if (state.director.frenzyCooldown > 0) {
+    state.director.frenzyCooldown = Math.max(0, state.director.frenzyCooldown - dt);
+  }
+
+  // Director passive Dread regen & AI casts occur during SIEGE
+  if (state.phase === 'SIEGE') {
+    const activeDefenders = Math.max(1, state.defenders.length);
+    const waveIdx = clamp(state.wave - 1, 0, TOTAL_WAVES - 1);
+    const waveMult = DIRECTOR_REGEN_WAVE_MULT[waveIdx];
+
+    let regenRate = (DIRECTOR_REGEN_BASE + DIRECTOR_REGEN_PER_DEFENDER * activeDefenders) * waveMult;
+
+    // If ALL defenders are downed simultaneously, Dread regen increases +50%
+    if (state.defenders.length > 0 && state.defenders.every((d) => d.downed)) {
+      regenRate *= DIRECTOR_ALL_DOWN_REGEN_MULT;
+    }
+
+    grantDread(state, regenRate * dt);
+
+    if (state.director.mode === 'AI') {
+      state.director.aiThinkTimer -= dt;
+      if (state.director.aiThinkTimer <= 0) {
+        const aiCommands = pickDirectorAiCommands(state);
+        for (const cmd of aiCommands) {
+          enqueueCommand(state, cmd);
+        }
+        const span = DIRECTOR_AI_THINK_MAX - DIRECTOR_AI_THINK_MIN;
+        state.director.aiThinkTimer = DIRECTOR_AI_THINK_MIN + nextRand(state) * span;
+      }
+    }
+  }
+}
+
+/** Step 2: Drain and validate all queued ClientCommands (Defenders + Human/AI Director). */
+function step2ProcessCommands(state: MatchState): void {
+  const queue = state.commandQueue.splice(0, state.commandQueue.length);
+
+  for (const cmd of queue) {
+    if (cmd.type === 'MOVE_AIM') {
+      const def = state.defenders.find((d) => d.id === cmd.actorId);
+      if (!def) continue;
+
+      const len = Math.hypot(cmd.moveX, cmd.moveY);
+      if (len > 1) {
+        def.moveX = cmd.moveX / len;
+        def.moveY = cmd.moveY / len;
+      } else {
+        def.moveX = Number.isFinite(cmd.moveX) ? cmd.moveX : 0;
+        def.moveY = Number.isFinite(cmd.moveY) ? cmd.moveY : 0;
+      }
+      def.manualAim = Boolean(cmd.manualAim);
+      if (Number.isFinite(cmd.aimAngle)) {
+        def.aimAngle = cmd.aimAngle;
+      }
+      def.manualAttack = Boolean(cmd.manualAttack);
+      continue;
+    }
+
+    if (cmd.type === 'DASH') {
+      const def = state.defenders.find((d) => d.id === cmd.actorId);
+      if (!def || def.downed || def.dashCooldown > 0 || def.dashTimer > 0) continue;
+
+      const moveLen = Math.hypot(def.moveX, def.moveY);
+      if (moveLen > 0.1) {
+        def.dashDirX = def.moveX / moveLen;
+        def.dashDirY = def.moveY / moveLen;
+      } else {
+        def.dashDirX = Math.cos(def.facingAngle);
+        def.dashDirY = Math.sin(def.facingAngle);
+      }
+      def.dashTimer = DASH_DURATION;
+      def.invulnTimer = Math.max(def.invulnTimer, DASH_IFRAMES);
+      def.dashCooldown = DASH_COOLDOWN;
+      continue;
+    }
+
+    if (cmd.type === 'BUILD') {
+      const def = state.defenders.find((d) => d.id === cmd.actorId);
+      if (!def) continue;
+
+      const check = validateBuildPlacement(state, def, cmd.kind, cmd.tileX, cmd.tileY);
+      if (!check.ok) continue;
+
+      const cfg = DEPLOYABLE_CONFIG[cmd.kind];
+      def.scrap -= cfg.cost;
+      const dep: DeployableState = {
+        id: nextId(state, 'dep'),
+        kind: cmd.kind,
+        ownerId: def.id,
+        tileX: cmd.tileX,
+        tileY: cmd.tileY,
+        x: cmd.tileX + 0.5,
+        y: cmd.tileY + 0.5,
+        hp: cfg.maxHp,
+        maxHp: cfg.maxHp,
+        fusing: false,
+        fuseTimer: 0,
+        fireCooldown: 0,
+        aimAngle: 0,
+      };
+      state.deployables.push(dep);
+      continue;
+    }
+
+    if (cmd.type === 'DIR_CAST') {
+      const check = validateDirectorCast(state, cmd.actorId, cmd.cast, cmd.x, cmd.y);
+      if (!check.ok) continue;
+
+      state.director.dread -= check.cost;
+      state.director.castsCount += 1;
+
+      const cfg = DIRECTOR_CAST_CONFIG[cmd.cast];
+      if (cmd.cast === 'FRENZY') {
+        state.director.frenzyCooldown = cfg.cooldown;
+      }
+
+      const spawnCount = cmd.cast === 'FRENZY' ? 0 : cfg.zombieCount;
+      const spawnDuration = cmd.cast === 'FRENZY' ? 0 : cfg.spawnDuration;
+      const spawnInterval = spawnDuration > 0 && spawnCount > 0 ? spawnDuration / spawnCount : 0;
+
+      state.telegraphs.push({
+        id: nextId(state, 'tel'),
+        kind: cmd.cast,
+        x: cmd.x,
+        y: cmd.y,
+        radius: cfg.radius,
+        duration: cfg.telegraphDuration,
+        remaining: cfg.telegraphDuration,
+        spawningActive: false,
+        spawnsRemaining: spawnCount,
+        spawnInterval,
+        spawnAccumulator: 0,
+      });
+    }
+  }
+}
+
+/** Step 3: Tick Telegraphs, HORDE_12 streaming rifts, and active Frenzy zones. */
+function step3TelegraphsAndFrenzy(state: MatchState, dt: number): void {
+  // Update active Frenzy zones
+  for (let i = state.frenzyZones.length - 1; i >= 0; i--) {
+    const zone = state.frenzyZones[i];
+    zone.remaining -= dt;
+    if (zone.remaining <= 0) {
+      state.frenzyZones.splice(i, 1);
+    }
+  }
+
+  // Update Telegraphs
+  for (let i = state.telegraphs.length - 1; i >= 0; i--) {
+    const tel = state.telegraphs[i];
+
+    if (!tel.spawningActive) {
+      tel.remaining -= dt;
+      if (tel.remaining > 0) continue;
+
+      if (tel.kind === 'SINGLE') {
+        spawnZombie(state, tel.x, tel.y);
+        state.telegraphs.splice(i, 1);
+      } else if (tel.kind === 'PACK_5') {
+        const count = DIRECTOR_CAST_CONFIG.PACK_5.zombieCount;
+        for (let k = 0; k < count; k++) {
+          const angle = (k / count) * Math.PI * 2 + nextRand(state) * 0.4;
+          const r = 0.65 + nextRand(state) * 0.7;
+          spawnZombie(state, tel.x + Math.cos(angle) * r, tel.y + Math.sin(angle) * r);
+        }
+        state.telegraphs.splice(i, 1);
+      } else if (tel.kind === 'HORDE_12') {
+        // Transition into 2.0s active rift spawning 12 zombies over 2.0s
+        tel.spawningActive = true;
+        tel.remaining = DIRECTOR_CAST_CONFIG.HORDE_12.spawnDuration;
+        tel.spawnAccumulator = tel.spawnInterval; // Spawn first immediately upon rift open
+      } else if (tel.kind === 'FRENZY') {
+        state.frenzyZones.push({
+          id: nextId(state, 'frz'),
+          x: tel.x,
+          y: tel.y,
+          radius: DIRECTOR_CAST_CONFIG.FRENZY.radius,
+          remaining: DIRECTOR_CAST_CONFIG.FRENZY.duration,
+          duration: DIRECTOR_CAST_CONFIG.FRENZY.duration,
+        });
+        state.telegraphs.splice(i, 1);
+      }
+      continue;
+    }
+
+    // Active HORDE_12 rift streaming spawns
+    tel.remaining = Math.max(0, tel.remaining - dt);
+    tel.spawnAccumulator += dt;
+    while (tel.spawnsRemaining > 0 && tel.spawnAccumulator >= tel.spawnInterval) {
+      tel.spawnAccumulator -= tel.spawnInterval;
+      tel.spawnsRemaining -= 1;
+      const angle = nextRand(state) * Math.PI * 2;
+      const r = nextRand(state) * (tel.radius * 0.75);
+      spawnZombie(state, tel.x + Math.cos(angle) * r, tel.y + Math.sin(angle) * r);
+    }
+
+    if (tel.spawnsRemaining <= 0 && tel.remaining <= 0) {
+      state.telegraphs.splice(i, 1);
+    }
+  }
+}
+
+/** Step 4: Update Defenders (revive/respawn, movement/dash, auto & manual sword attacks). */
+function step4Defenders(state: MatchState, dt: number): void {
+  const reviveR2 = DEFENDER_REVIVE_RADIUS * DEFENDER_REVIVE_RADIUS;
+
+  for (let idx = 0; idx < state.defenders.length; idx++) {
+    const def = state.defenders[idx];
+
+    if (def.downed) {
+      def.respawnTimer = Math.max(0, def.respawnTimer - dt);
+
+      // Check teammate revive within 1.5 tiles for 2.5s
+      let teammateNearby = false;
+      for (const mate of state.defenders) {
+        if (mate.id === def.id || mate.downed) continue;
+        if (distSq(def.x, def.y, mate.x, mate.y) <= reviveR2) {
+          teammateNearby = true;
+          break;
+        }
+      }
+
+      if (teammateNearby) {
+        def.reviveProgress += dt;
+        if (def.reviveProgress >= DEFENDER_REVIVE_TIME) {
+          // Instant revive in place
+          def.downed = false;
+          def.hp = def.maxHp;
+          def.respawnTimer = 0;
+          def.reviveProgress = 0;
+          continue;
+        }
+      } else {
+        def.reviveProgress = 0;
+      }
+
+      if (def.respawnTimer <= 0) {
+        // 10s Respawn at Keep
+        const spawn = getDefenderSpawnPos(idx);
+        const pos = { x: spawn.x, y: spawn.y };
+        resolveStaticCollisions(pos, def.radius, state.deployables);
+        def.x = pos.x;
+        def.y = pos.y;
+        def.downed = false;
+        def.hp = def.maxHp;
+        def.reviveProgress = 0;
+      }
+      continue;
+    }
+
+    // Living defender timers
+    if (def.attackCooldown > 0) def.attackCooldown = Math.max(0, def.attackCooldown - dt);
+    if (def.dashCooldown > 0) def.dashCooldown = Math.max(0, def.dashCooldown - dt);
+    if (def.invulnTimer > 0) def.invulnTimer = Math.max(0, def.invulnTimer - dt);
+
+    // Movement or Dash burst
+    const pos = { x: def.x, y: def.y };
+    if (def.dashTimer > 0) {
+      const dashStep = Math.min(dt, def.dashTimer);
+      const dashSpeed = DASH_DISTANCE / DASH_DURATION;
+      pos.x += def.dashDirX * dashSpeed * dashStep;
+      pos.y += def.dashDirY * dashSpeed * dashStep;
+      def.dashTimer = Math.max(0, def.dashTimer - dt);
+    } else if (Math.abs(def.moveX) > 1e-4 || Math.abs(def.moveY) > 1e-4) {
+      pos.x += def.moveX * DEFENDER_SPEED * dt;
+      pos.y += def.moveY * DEFENDER_SPEED * dt;
+      if (!def.manualAim) {
+        def.facingAngle = Math.atan2(def.moveY, def.moveX);
+      }
+    }
+
+    if (def.manualAim) {
+      def.facingAngle = def.aimAngle;
+    }
+
+    resolveStaticCollisions(pos, def.radius, state.deployables);
+    def.x = pos.x;
+    def.y = pos.y;
+
+    // Auto-attack swings automatically when a living zombie is in reach (manual aim override on desktop)
+    if (def.attackCooldown <= 0) {
+      const spec = SWORD_TIERS[def.swordTier];
+      let nearestZombie: ZombieState | null = null;
+      let nearestDist = Number.POSITIVE_INFINITY;
+
+      for (const z of state.zombies) {
+        if (z.hp <= 0) continue;
+        const d = dist(def.x, def.y, z.x, z.y);
+        if (d <= spec.reach + z.radius && d < nearestDist) {
+          nearestDist = d;
+          nearestZombie = z;
+        }
+      }
+
+      if (nearestZombie) {
+        const swingAngle = def.manualAim
+          ? def.aimAngle
+          : Math.atan2(nearestZombie.y - def.y, nearestZombie.x - def.x);
+        performSwordSwing(state, def, swingAngle);
+      } else if (def.manualAttack) {
+        const swingAngle = def.manualAim ? def.aimAngle : def.facingAngle;
+        performSwordSwing(state, def, swingAngle);
+      }
+    }
+  }
+}
+
+/** Step 5: Update Deployables (Barrel 0.4s fuses + chain detonations, Turret attacks). */
+function step5Deployables(state: MatchState, dt: number): void {
+  // 5a. Barrel fuses
+  for (const dep of state.deployables) {
+    if (dep.kind !== 'BARREL' || dep.hp <= 0 || !dep.fusing) continue;
+    dep.fuseTimer -= dt;
+    if (dep.fuseTimer <= 0) {
+      detonateBarrelChain(state, dep);
+    }
+  }
+
+  // 5b. Turret fire
+  const turretCfg = DEPLOYABLE_CONFIG.TURRET;
+  const turretRangeSq = turretCfg.range * turretCfg.range;
+
+  for (const dep of state.deployables) {
+    if (dep.kind !== 'TURRET' || dep.hp <= 0) continue;
+    if (dep.fireCooldown > 0) {
+      dep.fireCooldown = Math.max(0, dep.fireCooldown - dt);
+    }
+    if (dep.fireCooldown > 0) continue;
+
+    let nearest: ZombieState | null = null;
+    let bestD2 = turretRangeSq;
+    for (const z of state.zombies) {
+      if (z.hp <= 0) continue;
+      const d2 = distSq(dep.x, dep.y, z.x, z.y);
+      if (d2 <= bestD2) {
+        bestD2 = d2;
+        nearest = z;
+      }
+    }
+
+    if (nearest) {
+      dep.aimAngle = Math.atan2(nearest.y - dep.y, nearest.x - dep.x);
+      dep.fireCooldown = turretCfg.fireInterval;
+      nearest.hp -= turretCfg.damage;
+      pushEvent(state, {
+        kind: 'TRACER',
+        fromX: dep.x,
+        fromY: dep.y,
+        toX: nearest.x,
+        toY: nearest.y,
+        ttl: 0.14,
+      });
+      if (nearest.hp <= 0) {
+        nearest.hp = 0;
+        awardKillScrap(state, dep.ownerId);
+      }
+    }
+  }
+}
+
+/** Step 6: Update Zombies (targeting, direct steering, Barricade chewing, Keep & Defender attacks). */
+function step6Zombies(state: MatchState, dt: number): void {
+  const callbacks = {
+    onDamageDefender: (defender: DefenderState, dmg: number) => damageDefender(state, defender, dmg),
+    onDamageKeep: (dmg: number) => damageKeep(state, dmg),
+    onDamageDeployable: (dep: DeployableState, dmg: number) => damageDeployableByZombie(state, dep, dmg),
+  };
+
+  for (const z of state.zombies) {
+    if (z.hp <= 0) continue;
+    stepZombiePathingAndCombat(state, z, dt, callbacks);
+  }
+}
+
+/** Step 7: Cleanup dead entities/events & resolve Wave transitions / Win conditions. */
+function step7CleanupAndEndConditions(state: MatchState, dt: number): void {
+  // Prune dead zombies and destroyed deployables
+  state.zombies = state.zombies.filter((z) => z.hp > 0);
+  state.deployables = state.deployables.filter((dep) => dep.hp > 0);
+
+  // Decay transient VFX events
+  for (let i = state.events.length - 1; i >= 0; i--) {
+    state.events[i].ttl -= dt;
+    if (state.events[i].ttl <= 0) {
+      state.events.splice(i, 1);
+    }
+  }
+
+  // End conditions (EXACT priority: Keep HP <= 0 checked FIRST so simultaneous tie awards win to DIRECTOR)
+  if (state.keep.hp <= 0) {
+    state.keep.hp = 0;
+    state.phase = 'ENDED';
+    state.winner = 'DIRECTOR';
+    return;
+  }
+
+  if (state.phase === 'SIEGE' && state.phaseTimer <= 0) {
+    if (state.wave >= TOTAL_WAVES) {
+      state.phase = 'ENDED';
+      state.winner = 'DEFENDERS';
+    } else {
+      state.wave += 1;
+      state.phase = 'PREP';
+      state.phaseTimer = PREP_DURATION;
+    }
+  } else if (state.phase === 'PREP' && state.phaseTimer <= 0) {
+    state.phase = 'SIEGE';
+    state.phaseTimer = SIEGE_DURATION;
+  }
+}
+
+/**
+ * Advance simulation by one fixed step (default FIXED_DT = 0.05s / 20 Hz)
+ * executing the exact 7-step tick order.
+ */
+export function stepMatch(state: MatchState, dt: number = FIXED_DT): void {
+  if (state.phase === 'ENDED') return;
+
+  step1ClockDreadAndDirectorAi(state, dt);
+  step2ProcessCommands(state);
+  step3TelegraphsAndFrenzy(state, dt);
+  step4Defenders(state, dt);
+  step5Deployables(state, dt);
+  step6Zombies(state, dt);
+  step7CleanupAndEndConditions(state, dt);
+}
+
+/** Build a JSON-serializable snapshot of MatchState for 10 Hz WebSocket broadcast. */
+export function toMatchSnapshot(state: MatchState): MatchSnapshot {
+  const { commandQueue: _discard, ...snapshot } = state;
+  return snapshot;
+}
