@@ -93,7 +93,8 @@ function nextId(state: MatchState, prefix: string): string {
   return id;
 }
 
-type SimEventPayload = SimEvent extends infer E ? Omit<E, 'id'> : never;
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type SimEventPayload = DistributiveOmit<SimEvent, 'id'>;
 
 function pushEvent(state: MatchState, event: SimEventPayload): void {
   const id = state.nextEventId;
