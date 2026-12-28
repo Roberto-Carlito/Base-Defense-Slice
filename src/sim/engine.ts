@@ -93,7 +93,9 @@ function nextId(state: MatchState, prefix: string): string {
   return id;
 }
 
-function pushEvent(state: MatchState, event: Omit<SimEvent, 'id'>): void {
+type SimEventPayload = SimEvent extends infer E ? Omit<E, 'id'> : never;
+
+function pushEvent(state: MatchState, event: SimEventPayload): void {
   const id = state.nextEventId;
   state.nextEventId += 1;
   state.events.push({ ...event, id } as SimEvent);
@@ -745,13 +747,16 @@ function step2ProcessCommands(state: MatchState): void {
       state.director.dread -= check.cost;
       state.director.castsCount += 1;
 
-      const cfg = DIRECTOR_CAST_CONFIG[cmd.cast];
+      let spawnCount = 0;
+      let spawnDuration = 0;
       if (cmd.cast === 'FRENZY') {
-        state.director.frenzyCooldown = cfg.cooldown;
+        state.director.frenzyCooldown = DIRECTOR_CAST_CONFIG.FRENZY.cooldown;
+      } else {
+        const spawnCfg = DIRECTOR_CAST_CONFIG[cmd.cast];
+        spawnCount = spawnCfg.zombieCount;
+        spawnDuration = spawnCfg.spawnDuration;
       }
-
-      const spawnCount = cmd.cast === 'FRENZY' ? 0 : cfg.zombieCount;
-      const spawnDuration = cmd.cast === 'FRENZY' ? 0 : cfg.spawnDuration;
+      const cfg = DIRECTOR_CAST_CONFIG[cmd.cast];
       const spawnInterval = spawnDuration > 0 && spawnCount > 0 ? spawnDuration / spawnCount : 0;
 
       state.telegraphs.push({
