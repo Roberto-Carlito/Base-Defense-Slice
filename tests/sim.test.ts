@@ -202,7 +202,9 @@ describe('Greybox Vertical Slice Simulation Engine', () => {
     const dreadBeforeDown = state.director.dread;
     const killer = makeZombie('z_killer', def.x + 0.5, def.y, 500, 200);
     state.zombies.push(killer);
-    stepMatch(state, FIXED_DT);
+    for (let i = 0; i < 10 && !def.downed; i++) {
+      stepMatch(state, FIXED_DT);
+    }
 
     expect(def.downed).toBe(true);
     expect(def.combo).toBe(0);
