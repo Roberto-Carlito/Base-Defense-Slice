@@ -505,7 +505,7 @@ function armWatermelonIntercept(state: MatchState, def: DefenderState, allowPop:
 
   let bestKind: InterceptTargetKind | null = null;
   let bestId: string | null = null;
-  let bestDist = maxR;
+  let bestDist: number = maxR;
   let bestX = def.x;
   let bestY = def.y;
 
@@ -1310,7 +1310,7 @@ function step2ProcessCommands(state: MatchState): void {
         ty = clamp(cmd.targetY, 0.5, ARENA_HEIGHT - 0.5);
       } else {
         let bestZ: ZombieState | null = null;
-        let bestD = MUMEI_CONFIG.cruelSun.autoTargetRange;
+        let bestD: number = MUMEI_CONFIG.cruelSun.autoTargetRange;
         for (const z of state.zombies) {
           if (z.hp <= 0) continue;
           const d = dist(def.x, def.y, z.x, z.y);
