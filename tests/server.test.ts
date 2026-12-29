@@ -143,4 +143,61 @@ describe('WebSocket Server Room & Reconnect Protocol', () => {
     expect(room.state.telegraphs[0].kind).toBe('SINGLE');
     wsDir.close();
   });
+
+  it('Mumei join sets 120 Max HP, preserves heroId & ultCharge on reconnect, and accepts DEF_ULT', async () => {
+    server = createGameServer({ enableLoop: false });
+    const port = await server.start(0);
+
+    const ws1 = await openClient(port);
+    const joined1Promise = nextMessageOfType(ws1, 'JOINED');
+    send(ws1, { type: 'JOIN_ROOM', roomCode: 'MUM1', name: 'Mumei', role: 'DEFENDER', heroId: 'mumei' });
+    const joined1 = await joined1Promise;
+
+    expect(joined1.heroId).toBe('mumei');
+    const room = server.rooms.get('MUM1')!;
+    const def = room.state.defenders.find((d) => d.id === joined1.entityId)!;
+    expect(def.heroId).toBe('mumei');
+    expect(def.maxHp).toBe(120);
+    expect(def.ultMaxCharge).toBe(12);
+
+    def.scrap = 140;
+    def.ultCharge = 12;
+
+    const closed = new Promise<void>((resolve) => ws1.once('close', () => resolve()));
+    ws1.close();
+    await closed;
+    await new Promise((r) => setTimeout(r, 40));
+
+    const ws2 = await openClient(port);
+    const joined2Promise = nextMessageOfType(ws2, 'JOINED');
+    send(ws2, {
+      type: 'JOIN_ROOM',
+      roomCode: 'MUM1',
+      name: 'Mumei',
+      role: 'DEFENDER',
+      heroId: 'knight', // Reconnect must preserve original heroId
+      reconnectToken: joined1.reconnectToken,
+    });
+    const joined2 = await joined2Promise;
+
+    expect(joined2.entityId).toBe(joined1.entityId);
+    expect(joined2.heroId).toBe('mumei');
+    const restored = joined2.snapshot.defenders.find((d) => d.id === joined1.entityId)!;
+    expect(restored.heroId).toBe('mumei');
+    expect(restored.scrap).toBe(140);
+    expect(restored.ultCharge).toBe(12);
+
+    // Send DEF_ULT with spoofed actorId -> server rewrites actorId and starts 0.45s wind-up
+    send(ws2, {
+      type: 'CMD',
+      command: { type: 'DEF_ULT', actorId: 'spoofed', targetX: def.x + 2, targetY: def.y },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    server.stepAllRooms();
+
+    expect(def.ultCharge).toBe(0);
+    expect(def.ultWindupTimer).toBeGreaterThan(0);
+
+    ws2.close();
+  });
 });

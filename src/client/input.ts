@@ -21,6 +21,7 @@ export interface InputCallbacks {
   onDesktopAim: (moveX: number, moveY: number, aimAngle: number, manualAttack: boolean) => void;
   onDash: () => void;
   onSwing: (aimAngle?: number, manualAim?: boolean) => void;
+  onUlt: () => void;
   onBuild: (kind: DeployableKind, tileX: number, tileY: number, keepPlacementOpen: boolean) => void;
   onDirectorCast: (cast: DirectorCastKind, x: number, y: number) => void;
   onZoomChange: (zoom: number) => void;
@@ -270,6 +271,9 @@ export class InputController {
       if (code === 'Space') {
         e.preventDefault();
         this.cb.onDash();
+      } else if (code === 'KeyQ' || code === 'KeyE' || code === 'KeyR') {
+        e.preventDefault();
+        this.cb.onUlt();
       } else if (code === 'Digit1') {
         this.cb.setSelectedBuild(this.cb.getSelectedBuild() === 'BARRICADE' ? null : 'BARRICADE');
       } else if (code === 'Digit2') {

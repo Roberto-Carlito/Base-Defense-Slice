@@ -105,6 +105,87 @@ export function getSwordTier(combo: number): SwordTier {
   return 1;
 }
 
+// Mumei (unit.mumei — The Watermelon Knight) locked kit constants
+export type HeroId = 'knight' | 'mumei';
+export type CruelSunBracket = 'nat1' | 'oops' | 'solid' | 'big' | 'nat20';
+export type InterceptTargetKind = 'KEEP' | 'TURRET' | 'ALLY';
+
+export const MUMEI_CONFIG = {
+  maxHp: 120,
+  dashCooldown: 3.0,
+  dashBlock: 25,
+  blockDuration: 3.0,
+  interceptArmRadius: 2.8,
+  interceptDuration: 4.0,
+  swingStepResetTime: 2.2,
+  melonBash: {
+    damage: 22,
+    cooldown: 0.42,
+    reach: 2.3,
+    coneDeg: 105,
+    knockback: 0.35,
+    maxHits: 3,
+    markStacksApplied: 1,
+  },
+  solarCleave: {
+    damage: 38,
+    cooldown: 0.62,
+    reach: 3.0,
+    coneDeg: 200,
+    knockback: 0.75,
+    scorchStacksApplied: 1,
+  },
+  mark: {
+    bonusDamagePerStack: 4,
+    maxStacks: 3,
+    decayInterval: 4.0,
+  },
+  scorch: {
+    tickDamagePerStack: 6,
+    tickInterval: 1.5,
+    maxStacks: 5,
+  },
+  comboStaggerDuration: 0.5,
+  cruelSun: {
+    maxKills: 12,
+    windupDuration: 0.45,
+    windupMoveMult: 0.4,
+    autoTargetRange: 4.5,
+    radius: 4.2,
+    hitStopDuration: 0.08,
+    nat1: {
+      enemyDamage: 0,
+      splashDamage: 18,
+      flawSelfDamage: 6,
+      flawStumbleDuration: 0.5,
+    },
+    oops: {
+      enemyDamage: 45,
+      splashDamage: 10,
+    },
+    solid: {
+      enemyDamage: 95,
+      scorchStacks: 2,
+    },
+    big: {
+      enemyDamage: 135,
+      scorchStacks: 2,
+    },
+    nat20: {
+      enemyDamage: 220,
+      scorchStacks: 3,
+    },
+  },
+} as const;
+
+export function getCruelSunBracket(roll: number): CruelSunBracket {
+  if (roll <= 1) return 'nat1';
+  if (roll <= 6) return 'oops';
+  if (roll <= 14) return 'solid';
+  if (roll <= 19) return 'big';
+  return 'nat20';
+}
+
 // Deployables
 export type DeployableKind = 'BARRICADE' | 'BARREL' | 'TURRET';
 
@@ -219,6 +300,7 @@ export interface KeepState {
 export interface DefenderState {
   id: string;
   name: string;
+  heroId: HeroId;
   x: number;
   y: number;
   radius: number;
@@ -228,6 +310,20 @@ export interface DefenderState {
   combo: number;
   swordTier: SwordTier;
   facingAngle: number;
+  // Mumei 3-hit chain, non-retained Block, Watermelon Intercept, Cruel Sun, & Flaw state
+  swingStep: 0 | 1 | 2;
+  swingStepResetTimer: number;
+  block: number;
+  blockTimer: number;
+  interceptTargetKind: InterceptTargetKind | null;
+  interceptTargetId: string | null;
+  interceptTimer: number;
+  ultCharge: number;
+  ultMaxCharge: number;
+  ultWindupTimer: number;
+  ultTargetX: number;
+  ultTargetY: number;
+  flawStumbleTimer: number;
   // Input state (independent move / aim / swing intents)
   moveX: number;
   moveY: number;
@@ -270,6 +366,13 @@ export interface ZombieState {
   staggerTimer: number;
   frenzied: boolean;
   facingAngle: number;
+  // Mumei status badges (MRK & SCR)
+  markStacks: number;
+  markDecayTimer: number;
+  scorchStacks: number;
+  scorchTickTimer: number;
+  scorchSourceOwnerId: string | null;
+  scorchFromUlt: boolean;
 }
 
 export interface DeployableState {
@@ -329,6 +432,9 @@ export type SimEvent =
       id: number;
       kind: 'SLASH';
       actorId: string;
+      heroId?: HeroId;
+      swingStep?: 1 | 2 | 3;
+      isSolarCleave?: boolean;
       x: number;
       y: number;
       angle: number;
@@ -362,7 +468,7 @@ export type SimEvent =
       impulseX: number;
       impulseY: number;
       frenzied: boolean;
-      cause: 'SWORD' | 'EXPLOSION' | 'TURRET';
+      cause: 'SWORD' | 'EXPLOSION' | 'TURRET' | 'CRUEL_SUN' | 'SCORCH';
       ttl: number;
     }
   | {
@@ -374,6 +480,39 @@ export type SimEvent =
       y: number;
       amount: number;
       crit: boolean;
+      ttl: number;
+    }
+  | {
+      id: number;
+      kind: 'CRUEL_SUN_RESULT';
+      actorId: string;
+      x: number;
+      y: number;
+      radius: number;
+      roll: number;
+      bracket: CruelSunBracket;
+      success: boolean;
+      ttl: number;
+    }
+  | {
+      id: number;
+      kind: 'INTERCEPT';
+      actorId: string;
+      fromX: number;
+      fromY: number;
+      toX: number;
+      toY: number;
+      blocked: number;
+      overflow: number;
+      ttl: number;
+    }
+  | {
+      id: number;
+      kind: 'STATUS_POP';
+      x: number;
+      y: number;
+      label: string;
+      tone: 'GOLD' | 'RED' | 'GREEN' | 'PURPLE' | 'SLATE';
       ttl: number;
     };
 
@@ -394,6 +533,12 @@ export type ClientCommand =
       actorId: string;
       aimAngle?: number;
       manualAim?: boolean;
+    }
+  | {
+      type: 'DEF_ULT';
+      actorId: string;
+      targetX?: number;
+      targetY?: number;
     }
   | {
       type: 'MOVE_AIM';
@@ -455,6 +600,7 @@ export type ClientWireMessage =
       roomCode?: string;
       name?: string;
       role?: PlayerRole;
+      heroId?: HeroId;
       adminKey?: string;
       reconnectToken?: string;
     }
@@ -476,6 +622,7 @@ export type ServerWireMessage =
       roomCode: string;
       entityId: string;
       role: PlayerRole;
+      heroId?: HeroId;
       reconnectToken: string;
       snapshot: MatchSnapshot;
     }

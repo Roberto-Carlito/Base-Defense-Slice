@@ -6,12 +6,14 @@ import {
   DEPLOYABLE_CONFIG,
   DIRECTOR_CAST_CONFIG,
   FIXED_DT,
+  MUMEI_CONFIG,
   SWORD_TIERS,
   TOTAL_WAVES,
   type ClientCommand,
   type ClientWireMessage,
   type DeployableKind,
   type DirectorCastKind,
+  type HeroId,
   type MatchSnapshot,
   type MatchState,
   type PlayerRole,
@@ -34,6 +36,7 @@ interface SavedSession {
   roomCode: string;
   reconnectToken: string;
   role: PlayerRole;
+  heroId?: HeroId;
   name: string;
   adminKey?: string;
 }
@@ -46,6 +49,12 @@ interface HudDigest {
   deployableCount: number;
   dashOnCd: boolean;
   swingOnCd: boolean;
+  ultCharge: number;
+  ultWindup: boolean;
+  block: number;
+  intercept: boolean;
+  flaw: boolean;
+  cruelSunRoll: number;
 }
 
 const SESSION_KEY = 'keep_defense_session_v1';
@@ -88,9 +97,10 @@ function App(): React.ReactElement {
   const existing = loadSession();
 
   // Lobby form state
-  const [nameInput, setNameInput] = useState(existing?.name ?? 'Knight');
+  const [nameInput, setNameInput] = useState(existing?.name ?? 'Mumei');
   const [roomInput, setRoomInput] = useState(existing?.roomCode ?? '');
   const [roleInput, setRoleInput] = useState<PlayerRole>(existing?.role ?? 'DEFENDER');
+  const [heroInput, setHeroInput] = useState<HeroId>(existing?.heroId ?? 'mumei');
   const [adminKeyInput, setAdminKeyInput] = useState(existing?.adminKey ?? '');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -116,6 +126,8 @@ function App(): React.ReactElement {
   const joyKnobRef = useRef<HTMLDivElement | null>(null);
   const swingBtnRef = useRef<HTMLButtonElement | null>(null);
   const dashBtnRef = useRef<HTMLButtonElement | null>(null);
+  const ultBtnRef = useRef<HTMLButtonElement | null>(null);
+  const heroIdRef = useRef<HeroId>(existing?.heroId ?? 'mumei');
 
   // Mutable refs for 60 fps canvas loop & WebSocket / local offline transports
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -185,6 +197,14 @@ function App(): React.ReactElement {
   const computeDigest = (snap: MatchSnapshot): HudDigest => {
     const localId = overlayRef.current.localEntityId;
     const localDef = localId ? snap.defenders.find((d) => d.id === localId) : undefined;
+    let cruelSunRoll = 0;
+    for (let i = snap.events.length - 1; i >= 0; i--) {
+      const ev = snap.events[i];
+      if (ev.kind === 'CRUEL_SUN_RESULT' && (!localId || ev.actorId === localId)) {
+        cruelSunRoll = ev.roll;
+        break;
+      }
+    }
     return {
       phase: snap.phase,
       wave: snap.wave,
@@ -193,6 +213,12 @@ function App(): React.ReactElement {
       deployableCount: snap.deployables.length,
       dashOnCd: Boolean(localDef && localDef.dashCooldown > 0),
       swingOnCd: Boolean(localDef && localDef.attackCooldown > 0),
+      ultCharge: localDef?.ultCharge ?? 0,
+      ultWindup: Boolean(localDef && localDef.ultWindupTimer > 0),
+      block: Math.ceil(localDef?.block ?? 0),
+      intercept: Boolean(localDef && localDef.interceptTimer > 0),
+      flaw: Boolean(localDef && localDef.flawStumbleTimer > 0),
+      cruelSunRoll,
     };
   };
 
@@ -223,7 +249,13 @@ function App(): React.ReactElement {
       prevDigest.downed !== nextDigest.downed ||
       prevDigest.deployableCount !== nextDigest.deployableCount ||
       (prevDigest.dashOnCd && !nextDigest.dashOnCd) ||
-      (prevDigest.swingOnCd && !nextDigest.swingOnCd);
+      (prevDigest.swingOnCd && !nextDigest.swingOnCd) ||
+      prevDigest.ultCharge !== nextDigest.ultCharge ||
+      prevDigest.ultWindup !== nextDigest.ultWindup ||
+      prevDigest.block !== nextDigest.block ||
+      prevDigest.intercept !== nextDigest.intercept ||
+      prevDigest.flaw !== nextDigest.flaw ||
+      prevDigest.cruelSunRoll !== nextDigest.cruelSunRoll;
 
     // Throttle React HUD updates to ~10 Hz (every 2 simulation ticks) while keeping 20 Hz Canvas updates
     if (forceHud || importantChange || snap.tick % 2 === 0) {
@@ -237,7 +269,7 @@ function App(): React.ReactElement {
     handleIncomingSnapshot(snap, forceHud);
   };
 
-  const startOfflineMatch = (chosenRole: PlayerRole, playerName: string): void => {
+  const startOfflineMatch = (chosenRole: PlayerRole, playerName: string, chosenHero: HeroId = heroIdRef.current): void => {
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -261,12 +293,13 @@ function App(): React.ReactElement {
 
     const localId = chosenRole === 'DIRECTOR' ? 'dir_local' : 'def_local';
     if (chosenRole === 'DIRECTOR') {
-      addDefender(match, 'def_bot', 'Dummy');
+      addDefender(match, 'def_bot', 'Dummy', 'knight');
       setDirectorMode(match, 'HUMAN', localId);
     } else {
-      addDefender(match, localId, playerName || 'Knight');
+      addDefender(match, localId, playerName || (chosenHero === 'mumei' ? 'Mumei' : 'Knight'), chosenHero);
     }
 
+    heroIdRef.current = chosenHero;
     localMatchRef.current = match;
     overlayRef.current.localEntityId = localId;
     overlayRef.current.localRole = chosenRole;
@@ -300,7 +333,9 @@ function App(): React.ReactElement {
       if (msg.type === 'CMD') {
         enqueueCommand(localMatch, msg.command);
       } else if (msg.type === 'RESTART_MATCH') {
-        startOfflineMatch(overlayRef.current.localRole, nameInput.trim() || 'Knight');
+        const chosenHero = heroIdRef.current;
+        const fallbackName = chosenHero === 'mumei' ? 'Mumei' : 'Knight';
+        startOfflineMatch(overlayRef.current.localRole, nameInput.trim() || fallbackName, chosenHero);
       }
       return;
     }
@@ -324,6 +359,7 @@ function App(): React.ReactElement {
     roomCode?: string;
     name: string;
     role: PlayerRole;
+    heroId?: HeroId;
     adminKey?: string;
     reconnectToken?: string;
   }): void => {
@@ -350,6 +386,7 @@ function App(): React.ReactElement {
         roomCode: joinParams.roomCode,
         name: joinParams.name,
         role: joinParams.role,
+        heroId: joinParams.heroId,
         adminKey: joinParams.adminKey || undefined,
         reconnectToken: joinParams.reconnectToken,
       };
@@ -365,10 +402,13 @@ function App(): React.ReactElement {
       }
 
       if (msg.type === 'JOINED') {
+        const resolvedHero: HeroId = msg.heroId ?? joinParams.heroId ?? 'knight';
+        heroIdRef.current = resolvedHero;
         const saved: SavedSession = {
           roomCode: msg.roomCode,
           reconnectToken: msg.reconnectToken,
           role: msg.role,
+          heroId: resolvedHero,
           name: joinParams.name,
           adminKey: joinParams.adminKey,
         };
@@ -418,6 +458,7 @@ function App(): React.ReactElement {
           roomCode: saved.roomCode,
           name: saved.name,
           role: saved.role,
+          heroId: saved.heroId,
           adminKey: saved.adminKey,
           reconnectToken: saved.reconnectToken,
         });
@@ -497,6 +538,9 @@ function App(): React.ReactElement {
         if (!actorId) return;
         sendCmd({ type: 'DEF_SWING', actorId, aimAngle, manualAim });
       },
+      onUlt: () => {
+        triggerUlt();
+      },
       onBuild: (kind, tileX, tileY, keepPlacementOpen) => {
         const actorId = overlayRef.current.localEntityId;
         if (!actorId) return;
@@ -543,10 +587,12 @@ function App(): React.ReactElement {
     e.preventDefault();
     sessionRef.current = null;
     saveSession(null);
+    const fallbackName = roleInput === 'DIRECTOR' ? 'Director' : heroInput === 'mumei' ? 'Mumei' : 'Knight';
     connectSocket({
       roomCode: roomInput.trim().toUpperCase() || undefined,
-      name: nameInput.trim() || (roleInput === 'DIRECTOR' ? 'Director' : 'Knight'),
+      name: nameInput.trim() || fallbackName,
       role: roleInput,
+      heroId: roleInput === 'DEFENDER' ? heroInput : undefined,
       adminKey: roleInput === 'DIRECTOR' ? adminKeyInput.trim() : undefined,
     });
   };
@@ -605,6 +651,12 @@ function App(): React.ReactElement {
     sendCmd({ type: 'DEF_DASH', actorId });
   };
 
+  const triggerUlt = (): void => {
+    const actorId = overlayRef.current.localEntityId;
+    if (!actorId) return;
+    sendCmd({ type: 'DEF_ULT', actorId });
+  };
+
   if (!inRoom) {
     return (
       <div
@@ -648,7 +700,7 @@ function App(): React.ReactElement {
               value={nameInput}
               onChange={(e) => setNameInput(e.target.value)}
               maxLength={20}
-              placeholder="Knight"
+              placeholder={heroInput === 'mumei' ? 'Mumei' : 'Knight'}
               style={inputStyle}
             />
           </label>
@@ -689,6 +741,44 @@ function App(): React.ReactElement {
             </button>
           </div>
 
+          {roleInput === 'DEFENDER' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <span style={{ fontSize: 11, fontWeight: 700, color: '#94a3b8' }}>Hero</span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHeroInput('mumei');
+                    if (nameInput === 'Knight') setNameInput('Mumei');
+                  }}
+                  style={{
+                    ...roleToggleStyle,
+                    background: heroInput === 'mumei' ? '#15803d' : '#263144',
+                    borderColor: heroInput === 'mumei' ? '#4ade80' : '#334155',
+                    fontSize: 11,
+                  }}
+                >
+                  MUMEI (Watermelon)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHeroInput('knight');
+                    if (nameInput === 'Mumei') setNameInput('Knight');
+                  }}
+                  style={{
+                    ...roleToggleStyle,
+                    background: heroInput === 'knight' ? '#334155' : '#263144',
+                    borderColor: heroInput === 'knight' ? '#cbd5e1' : '#334155',
+                    fontSize: 11,
+                  }}
+                >
+                  KNIGHT (Classic)
+                </button>
+              </div>
+            </div>
+          )}
+
           {roleInput === 'DIRECTOR' && (
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: '#cbd5e1' }}>
               Admin Key (optional unless ADMIN_KEY env is set)
@@ -720,7 +810,13 @@ function App(): React.ReactElement {
           <div style={{ display: 'flex', gap: 8 }}>
             <button
               type="button"
-              onClick={() => startOfflineMatch(roleInput, nameInput.trim() || 'Knight')}
+              onClick={() =>
+                startOfflineMatch(
+                  roleInput,
+                  nameInput.trim() || (heroInput === 'mumei' ? 'Mumei' : 'Knight'),
+                  heroInput,
+                )
+              }
               style={{
                 flex: 1,
                 padding: '12px 14px',
@@ -755,9 +851,9 @@ function App(): React.ReactElement {
           </div>
 
           <div style={{ fontSize: 11, color: '#94a3b8', lineHeight: 1.5 }}>
-            <b>Desktop:</b> WASD move · Space dash · Mouse aim/click swing · 1/2/3 build · Wheel zoom
+            <b>Desktop:</b> WASD move · Space dash · Q/E/R Cruel Sun · Click swing · 1/2/3 build
             <br />
-            <b>Mobile:</b> Left-side virtual joystick · Pinch zoom · Right-side Dash &amp; Build buttons
+            <b>Mobile:</b> Left joystick · Pinch zoom · Right Cruel Sun, Swing, Dash &amp; Build
           </div>
         </form>
       </div>
@@ -769,13 +865,41 @@ function App(): React.ReactElement {
   const keepHpPct = snapshot ? Math.round((snapshot.keep.hp / Math.max(1, snapshot.keep.maxHp)) * 100) : 100;
   const dreadPct = snapshot ? Math.round((snapshot.director.dread / snapshot.director.maxDread) * 100) : 0;
 
-  const swingMaxCd = localDefender ? 1 / SWORD_TIERS[localDefender.swordTier].attacksPerSecond : 1 / 2.4;
+  const isMumei = localDefender?.heroId === 'mumei';
+  const swingMaxCd = localDefender
+    ? isMumei
+      ? localDefender.swingStep === 0
+        ? MUMEI_CONFIG.solarCleave.cooldown
+        : MUMEI_CONFIG.melonBash.cooldown
+      : 1 / SWORD_TIERS[localDefender.swordTier].attacksPerSecond
+    : 1 / 2.4;
   const swingCdFrac = localDefender ? clamp01(localDefender.attackCooldown / Math.max(0.05, swingMaxCd)) : 0;
-  const dashCdFrac = localDefender ? clamp01(localDefender.dashCooldown / DASH_COOLDOWN) : 0;
+  const dashMaxCd = isMumei ? MUMEI_CONFIG.dashCooldown : DASH_COOLDOWN;
+  const dashCdFrac = localDefender ? clamp01(localDefender.dashCooldown / dashMaxCd) : 0;
   const dashOnCd = Boolean(localDefender && localDefender.dashCooldown > 0);
   const shortSwordName = localDefender
     ? SWORD_TIERS[localDefender.swordTier].name.replace(' Sword', '').replace('sword', '')
     : 'Short';
+  const mumeiStepLabel = localDefender
+    ? localDefender.swingStep === 2
+      ? 'SOLAR 3/3'
+      : `BASH ${localDefender.swingStep + 1}/3`
+    : 'BASH 1/3';
+  const ultMax = localDefender && localDefender.ultMaxCharge > 0 ? localDefender.ultMaxCharge : MUMEI_CONFIG.cruelSun.maxKills;
+  const ultCharge = localDefender ? Math.min(ultMax, localDefender.ultCharge) : 0;
+  const ultPct = Math.round((ultCharge / Math.max(1, ultMax)) * 100);
+  const ultReady = Boolean(isMumei && localDefender && !localDefender.downed && ultCharge >= ultMax && localDefender.ultWindupTimer <= 0 && localDefender.flawStumbleTimer <= 0);
+  const ultDisabled = Boolean(!localDefender || localDefender.downed || localDefender.ultWindupTimer > 0 || localDefender.flawStumbleTimer > 0 || ultCharge < ultMax);
+  const latestCruelSunEvent = (() => {
+    if (!snapshot) return null;
+    for (let i = snapshot.events.length - 1; i >= 0; i--) {
+      const ev = snapshot.events[i];
+      if (ev.kind === 'CRUEL_SUN_RESULT' && (!entityId || ev.actorId === entityId)) {
+        return ev;
+      }
+    }
+    return null;
+  })();
 
   const renderRoomPill = (
     <div style={{ ...hudPillStyle, pointerEvents: 'auto', padding: isNarrowTop ? '4px 8px' : '6px 10px', gap: isNarrowTop ? 5 : 8, fontSize: isNarrowTop ? 11 : 12 }}>
@@ -968,12 +1092,47 @@ function App(): React.ReactElement {
         </div>
       )}
 
+      {/* LIVE CRUEL SUN D20 CALLOUT PILL */}
+      {latestCruelSunEvent && (
+        <div
+          data-hud-zone="true"
+          style={{
+            position: 'absolute',
+            top: localDefender?.downed ? (isNarrowTop ? 114 : 88) : isNarrowTop ? 80 : 54,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: latestCruelSunEvent.success
+              ? 'rgba(180, 83, 9, 0.95)'
+              : latestCruelSunEvent.bracket === 'nat1'
+                ? 'rgba(127, 29, 29, 0.95)'
+                : 'rgba(51, 65, 85, 0.95)',
+            border: `1.5px solid ${
+              latestCruelSunEvent.success
+                ? '#fde047'
+                : latestCruelSunEvent.bracket === 'nat1'
+                  ? '#fca5a5'
+                  : '#94a3b8'
+            }`,
+            color: '#f8fafc',
+            padding: '4px 12px',
+            borderRadius: 999,
+            fontSize: 11.5,
+            fontWeight: 900,
+            letterSpacing: 0.4,
+            pointerEvents: 'none',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          CRUEL SUN · D20: {latestCruelSunEvent.roll} [{latestCruelSunEvent.bracket.toUpperCase()}]
+        </div>
+      )}
+
       {/* COMPACT MOBILE PLACEMENT BANNER (centered safely above controls band) */}
       {isCompact && role === 'DEFENDER' && localDefender && renderPlacementBanner && (
         <div
           style={{
             position: 'absolute',
-            bottom: 168,
+            bottom: 194,
             left: '50%',
             transform: 'translateX(-50%)',
             zIndex: 5,
@@ -1073,20 +1232,20 @@ function App(): React.ReactElement {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: 6,
-            padding: '0 8px',
+            gap: isMumei ? 4 : 6,
+            padding: isMumei ? '0 6px' : '0 8px',
             borderRadius: 8,
             background: 'rgba(15, 23, 42, 0.9)',
             border: '1px solid rgba(148, 163, 184, 0.28)',
-            fontSize: 10,
+            fontSize: isMumei ? 9.5 : 10,
             pointerEvents: 'none',
             whiteSpace: 'nowrap',
             overflow: 'hidden',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, flexShrink: 0 }}>
             <span style={{ fontWeight: 800, color: '#86efac' }}>HP</span>
-            <div style={{ ...barTrackStyle, width: 42, height: 8 }}>
+            <div style={{ ...barTrackStyle, width: isMumei ? 32 : 42, height: 8 }}>
               <div
                 style={{
                   width: `${Math.round((localDefender.hp / localDefender.maxHp) * 100)}%`,
@@ -1099,26 +1258,92 @@ function App(): React.ReactElement {
               {Math.ceil(localDefender.hp)}/{localDefender.maxHp}
             </span>
           </div>
-          <span style={{ opacity: 0.35 }}>|</span>
-          <span style={{ color: '#fbbf24', fontWeight: 800 }}>SCRAP {localDefender.scrap}</span>
-          <span style={{ opacity: 0.35 }}>|</span>
-          <span style={{ color: '#f8fafc', fontWeight: 800 }}>COMBO {localDefender.combo}</span>
-          <span
-            style={{
-              padding: '2px 5px',
-              borderRadius: 4,
-              fontSize: 9.5,
-              fontWeight: 800,
-              background:
-                localDefender.swordTier === 3
-                  ? '#ea580c'
-                  : localDefender.swordTier === 2
-                    ? '#ca8a04'
-                    : '#475569',
-            }}
-          >
-            T{localDefender.swordTier} {shortSwordName}
-          </span>
+          {isMumei ? (
+            <>
+              <span style={{ color: '#fbbf24', fontWeight: 800, flexShrink: 0 }}>SC {localDefender.scrap}</span>
+              <span
+                style={{
+                  padding: '2px 5px',
+                  borderRadius: 4,
+                  fontSize: 9,
+                  fontWeight: 800,
+                  background: localDefender.swingStep === 2 ? '#c2410c' : '#15803d',
+                  color: '#f8fafc',
+                  flexShrink: 0,
+                }}
+              >
+                {mumeiStepLabel}
+              </span>
+              {localDefender.block > 0 && (
+                <span
+                  style={{
+                    padding: '2px 5px',
+                    borderRadius: 4,
+                    fontSize: 9,
+                    fontWeight: 800,
+                    background: '#0f766e',
+                    color: '#ccfbf1',
+                    flexShrink: 0,
+                  }}
+                >
+                  BLK {Math.ceil(localDefender.block)}
+                </span>
+              )}
+              {localDefender.interceptTimer > 0 && (
+                <span
+                  style={{
+                    padding: '2px 4px',
+                    borderRadius: 4,
+                    fontSize: 9,
+                    fontWeight: 800,
+                    background: '#0369a1',
+                    color: '#e0f2fe',
+                    flexShrink: 0,
+                  }}
+                >
+                  INT
+                </span>
+              )}
+              {localDefender.flawStumbleTimer > 0 && (
+                <span
+                  style={{
+                    padding: '2px 4px',
+                    borderRadius: 4,
+                    fontSize: 9,
+                    fontWeight: 800,
+                    background: '#7e22ce',
+                    color: '#f3e8ff',
+                    flexShrink: 0,
+                  }}
+                >
+                  FLAW
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              <span style={{ opacity: 0.35 }}>|</span>
+              <span style={{ color: '#fbbf24', fontWeight: 800 }}>SCRAP {localDefender.scrap}</span>
+              <span style={{ opacity: 0.35 }}>|</span>
+              <span style={{ color: '#f8fafc', fontWeight: 800 }}>COMBO {localDefender.combo}</span>
+              <span
+                style={{
+                  padding: '2px 5px',
+                  borderRadius: 4,
+                  fontSize: 9.5,
+                  fontWeight: 800,
+                  background:
+                    localDefender.swordTier === 3
+                      ? '#ea580c'
+                      : localDefender.swordTier === 2
+                        ? '#ca8a04'
+                        : '#475569',
+                }}
+              >
+                T{localDefender.swordTier} {shortSwordName}
+              </span>
+            </>
+          )}
         </div>
       )}
 
@@ -1149,28 +1374,89 @@ function App(): React.ReactElement {
             <span style={{ fontFamily: 'monospace', fontSize: 12 }}>
               {Math.ceil(localDefender.hp)}/{localDefender.maxHp}
             </span>
+            {isMumei && localDefender.block > 0 && (
+              <span
+                style={{
+                  padding: '2px 6px',
+                  borderRadius: 4,
+                  fontSize: 10.5,
+                  fontWeight: 800,
+                  background: '#0f766e',
+                  color: '#ccfbf1',
+                }}
+              >
+                BLK {Math.ceil(localDefender.block)}
+              </span>
+            )}
           </div>
 
           <div style={hudPillStyle}>
             <span style={{ color: '#fbbf24', fontWeight: 800 }}>SCRAP {localDefender.scrap}</span>
             <span style={{ opacity: 0.35 }}>|</span>
-            <span style={{ color: '#f8fafc', fontWeight: 800 }}>COMBO {localDefender.combo}</span>
-            <span
-              style={{
-                padding: '2px 6px',
-                borderRadius: 4,
-                fontSize: 11,
-                fontWeight: 800,
-                background:
-                  localDefender.swordTier === 3
-                    ? '#ea580c'
-                    : localDefender.swordTier === 2
-                      ? '#ca8a04'
-                      : '#475569',
-              }}
-            >
-              T{localDefender.swordTier} {SWORD_TIERS[localDefender.swordTier].name}
-            </span>
+            {isMumei ? (
+              <>
+                <span
+                  style={{
+                    padding: '2px 6px',
+                    borderRadius: 4,
+                    fontSize: 11,
+                    fontWeight: 800,
+                    background: localDefender.swingStep === 2 ? '#c2410c' : '#15803d',
+                    color: '#f8fafc',
+                  }}
+                >
+                  {mumeiStepLabel}
+                </span>
+                {localDefender.interceptTimer > 0 && (
+                  <span
+                    style={{
+                      padding: '2px 6px',
+                      borderRadius: 4,
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                      background: '#0369a1',
+                      color: '#e0f2fe',
+                    }}
+                  >
+                    INT
+                  </span>
+                )}
+                {localDefender.flawStumbleTimer > 0 && (
+                  <span
+                    style={{
+                      padding: '2px 6px',
+                      borderRadius: 4,
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                      background: '#7e22ce',
+                      color: '#f3e8ff',
+                    }}
+                  >
+                    FLAW
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                <span style={{ color: '#f8fafc', fontWeight: 800 }}>COMBO {localDefender.combo}</span>
+                <span
+                  style={{
+                    padding: '2px 6px',
+                    borderRadius: 4,
+                    fontSize: 11,
+                    fontWeight: 800,
+                    background:
+                      localDefender.swordTier === 3
+                        ? '#ea580c'
+                        : localDefender.swordTier === 2
+                          ? '#ca8a04'
+                          : '#475569',
+                  }}
+                >
+                  T{localDefender.swordTier} {SWORD_TIERS[localDefender.swordTier].name}
+                </span>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -1193,6 +1479,76 @@ function App(): React.ReactElement {
           }}
         >
           {!isCompact && renderPlacementBanner}
+
+          {isMumei && (
+            <button
+              ref={ultBtnRef}
+              type="button"
+              disabled={ultDisabled}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
+                setButtonPressed(ultBtnRef.current, true);
+                if (!ultDisabled) {
+                  triggerUlt();
+                }
+              }}
+              onPointerUp={(e) => {
+                e.stopPropagation();
+                setButtonPressed(ultBtnRef.current, false);
+              }}
+              onPointerCancel={(e) => {
+                e.stopPropagation();
+                setButtonPressed(ultBtnRef.current, false);
+              }}
+              onLostPointerCapture={() => {
+                setButtonPressed(ultBtnRef.current, false);
+              }}
+              style={{
+                position: 'relative',
+                overflow: 'hidden',
+                height: 34,
+                minWidth: isCompact ? 0 : 180,
+                width: isCompact ? '100%' : undefined,
+                padding: '0 10px',
+                borderRadius: 999,
+                border: `2px solid ${ultReady ? '#fbbf24' : '#475569'}`,
+                background: ultReady ? '#92400e' : '#1e293b',
+                color: ultReady ? '#fef9c3' : '#e2e8f0',
+                fontWeight: 900,
+                fontSize: isCompact ? 10.5 : 11.5,
+                letterSpacing: 0.35,
+                cursor: ultDisabled ? 'default' : 'pointer',
+                opacity: localDefender.downed ? 0.5 : 1,
+                touchAction: 'none',
+                transition: 'transform 60ms ease',
+              }}
+            >
+              <div
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  bottom: 0,
+                  width: `${ultPct}%`,
+                  background: ultReady ? 'rgba(251, 191, 36, 0.35)' : 'rgba(245, 158, 11, 0.25)',
+                  pointerEvents: 'none',
+                }}
+              />
+              <span style={{ position: 'relative', zIndex: 1 }}>
+                {localDefender.ultWindupTimer > 0
+                  ? 'CRUEL SUN...'
+                  : ultReady
+                    ? `CRUEL SUN READY ${ultCharge}/${ultMax}`
+                    : `CRUEL SUN ${ultCharge}/${ultMax}`}
+              </span>
+            </button>
+          )}
 
           <div style={{ display: 'flex', gap: isCompact ? 6 : 8 }}>
             <button

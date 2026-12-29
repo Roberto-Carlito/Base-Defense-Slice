@@ -41,12 +41,12 @@ export function getHudSafeInsets(width: number, height: number, role: PlayerRole
         w: 138,
         h: 132,
       });
-      // Right action dock (SWING/DASH + 3 build cards)
+      // Right action dock (CRUEL SUN + SWING/DASH + 3 build cards)
       excludedRects.push({
         x: width - 220,
-        y: height - 172,
+        y: height - 204,
         w: 220,
-        h: 132,
+        h: 164,
       });
     } else {
       // Director cast dock at bottom-right
@@ -74,12 +74,12 @@ export function getHudSafeInsets(width: number, height: number, role: PlayerRole
       w: 170,
       h: 226,
     });
-    // Right action/build dock
+    // Right action/build dock (including CRUEL SUN pill)
     excludedRects.push({
       x: width - 270,
-      y: height - 150,
+      y: height - 196,
       w: 270,
-      h: 150,
+      h: 196,
     });
   } else {
     excludedRects.push({

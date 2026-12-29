@@ -10,6 +10,7 @@ import {
   SNAPSHOT_INTERVAL_TICKS,
   type ClientCommand,
   type ClientWireMessage,
+  type HeroId,
   type MatchState,
   type PlayerRole,
   type ServerWireMessage,
@@ -27,6 +28,7 @@ export interface SessionRecord {
   reconnectToken: string;
   entityId: string;
   role: PlayerRole;
+  heroId: HeroId;
   name: string;
   ws: WebSocket | null;
   connected: boolean;
@@ -154,7 +156,10 @@ export function createGameServer(options: GameServerOptions = {}): GameServerHan
     room.lastActivityAt = Date.now();
 
     const requestedRole: PlayerRole = msg.role === 'DIRECTOR' ? 'DIRECTOR' : 'DEFENDER';
-    const cleanName = (msg.name ?? '').trim().slice(0, 20) || (requestedRole === 'DIRECTOR' ? 'Director' : 'Knight');
+    const requestedHeroId: HeroId = msg.heroId === 'mumei' ? 'mumei' : 'knight';
+    const cleanName =
+      (msg.name ?? '').trim().slice(0, 20) ||
+      (requestedRole === 'DIRECTOR' ? 'Director' : requestedHeroId === 'mumei' ? 'Mumei' : 'Knight');
 
     // 1. Reconnect path via reconnectToken
     if (msg.reconnectToken && room.sessions.has(msg.reconnectToken)) {
@@ -186,6 +191,7 @@ export function createGameServer(options: GameServerOptions = {}): GameServerHan
         roomCode: room.code,
         entityId: session.entityId,
         role: session.role,
+        heroId: session.heroId,
         reconnectToken: session.reconnectToken,
         snapshot: toMatchSnapshot(room.state),
       });
@@ -223,6 +229,7 @@ export function createGameServer(options: GameServerOptions = {}): GameServerHan
         reconnectToken,
         entityId,
         role: 'DIRECTOR',
+        heroId: 'knight',
         name: cleanName,
         ws,
         connected: true,
@@ -237,6 +244,7 @@ export function createGameServer(options: GameServerOptions = {}): GameServerHan
         roomCode: room.code,
         entityId,
         role: 'DIRECTOR',
+        heroId: 'knight',
         reconnectToken,
         snapshot: toMatchSnapshot(room.state),
       });
@@ -247,12 +255,13 @@ export function createGameServer(options: GameServerOptions = {}): GameServerHan
     // 3. New DEFENDER join
     const entityId = `def_${room.state.nextEntityId++}`;
     const reconnectToken = generateToken();
-    addDefender(room.state, entityId, cleanName);
+    addDefender(room.state, entityId, cleanName, requestedHeroId);
 
     const session: SessionRecord = {
       reconnectToken,
       entityId,
       role: 'DEFENDER',
+      heroId: requestedHeroId,
       name: cleanName,
       ws,
       connected: true,
@@ -266,6 +275,7 @@ export function createGameServer(options: GameServerOptions = {}): GameServerHan
       roomCode: room.code,
       entityId,
       role: 'DEFENDER',
+      heroId: requestedHeroId,
       reconnectToken,
       snapshot: toMatchSnapshot(room.state),
     });
@@ -303,6 +313,7 @@ export function createGameServer(options: GameServerOptions = {}): GameServerHan
         def.dashBufferTimer = 0;
         def.bufferedSwingAimAngle = null;
         def.bufferedSwingManualAim = false;
+        def.ultWindupTimer = 0;
       }
     } else if (session.role === 'DIRECTOR') {
       if (room.state.director.controllerId === session.entityId) {
@@ -350,7 +361,7 @@ export function createGameServer(options: GameServerOptions = {}): GameServerHan
     for (const session of room.sessions.values()) {
       if (!session.connected) continue;
       if (session.role === 'DEFENDER') {
-        addDefender(fresh, session.entityId, session.name);
+        addDefender(fresh, session.entityId, session.name, session.heroId);
       } else if (session.role === 'DIRECTOR') {
         setDirectorMode(fresh, 'HUMAN', session.entityId);
       }

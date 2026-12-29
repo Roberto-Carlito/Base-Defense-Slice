@@ -37,6 +37,12 @@ function makeZombie(id: string, x: number, y: number, hp = 60, damage = 12): Zom
     staggerTimer: 0,
     frenzied: false,
     facingAngle: 0,
+    markStacks: 0,
+    markDecayTimer: 0,
+    scorchStacks: 0,
+    scorchTickTimer: 0,
+    scorchSourceOwnerId: null,
+    scorchFromUlt: false,
   };
 }
 

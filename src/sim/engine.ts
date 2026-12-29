@@ -34,6 +34,7 @@ import {
   DIRECTOR_REGEN_WAVE_MULT,
   DIRECTOR_START_DREAD,
   FIXED_DT,
+  getCruelSunBracket,
   getSwordTier,
   KEEP_CENTER_X,
   KEEP_CENTER_Y,
@@ -43,11 +44,13 @@ import {
   KEEP_MIN_X,
   KEEP_MIN_Y,
   KEEP_SIZE,
+  MUMEI_CONFIG,
   PREP_DURATION,
   SIEGE_DURATION,
   SWING_INPUT_BUFFER,
   SWORD_TIERS,
   TOTAL_WAVES,
+  ZOMBIE_ATTACK_INTERVAL,
   ZOMBIE_BASE_DAMAGE,
   ZOMBIE_BASE_HP,
   ZOMBIE_BASE_SPEED,
@@ -61,6 +64,8 @@ import {
   type DeployableState,
   type DirectorCastKind,
   type DirectorMode,
+  type HeroId,
+  type InterceptTargetKind,
   type MatchSnapshot,
   type MatchState,
   type SimEvent,
@@ -187,7 +192,12 @@ function getDefenderSpawnPos(index: number): { x: number; y: number } {
 }
 
 /** Add a Defender to the match and scale Keep Max HP to 1000 + 250 * (activeDefenders - 1). */
-export function addDefender(state: MatchState, id: string, name: string): DefenderState {
+export function addDefender(
+  state: MatchState,
+  id: string,
+  name: string,
+  heroId: HeroId = 'knight',
+): DefenderState {
   const existing = state.defenders.find((d) => d.id === id);
   if (existing) {
     existing.connected = true;
@@ -196,18 +206,33 @@ export function addDefender(state: MatchState, id: string, name: string): Defend
   }
 
   const spawn = getDefenderSpawnPos(state.defenders.length);
+  const maxHp = heroId === 'mumei' ? MUMEI_CONFIG.maxHp : DEFENDER_MAX_HP;
   const defender: DefenderState = {
     id,
-    name: name || `Hero ${state.defenders.length + 1}`,
+    name: name || (heroId === 'mumei' ? 'Mumei' : `Hero ${state.defenders.length + 1}`),
+    heroId,
     x: spawn.x,
     y: spawn.y,
     radius: DEFENDER_RADIUS,
-    hp: DEFENDER_MAX_HP,
-    maxHp: DEFENDER_MAX_HP,
+    hp: maxHp,
+    maxHp,
     scrap: DEFENDER_STARTING_SCRAP,
     combo: 0,
     swordTier: 1,
     facingAngle: 0,
+    swingStep: 0,
+    swingStepResetTimer: 0,
+    block: 0,
+    blockTimer: 0,
+    interceptTargetKind: null,
+    interceptTargetId: null,
+    interceptTimer: 0,
+    ultCharge: 0,
+    ultMaxCharge: heroId === 'mumei' ? MUMEI_CONFIG.cruelSun.maxKills : 0,
+    ultWindupTimer: 0,
+    ultTargetX: spawn.x,
+    ultTargetY: spawn.y,
+    flawStumbleTimer: 0,
     moveX: 0,
     moveY: 0,
     vx: 0,
@@ -426,20 +451,181 @@ function spawnZombie(state: MatchState, x: number, y: number): ZombieState {
     staggerTimer: 0,
     frenzied: false,
     facingAngle: Math.atan2(KEEP_CENTER_Y - pos.y, KEEP_CENTER_X - pos.x),
+    markStacks: 0,
+    markDecayTimer: 0,
+    scorchStacks: 0,
+    scorchTickTimer: 0,
+    scorchSourceOwnerId: null,
+    scorchFromUlt: false,
   };
   state.zombies.push(zombie);
   return zombie;
 }
 
-function awardKillScrap(state: MatchState, killerId: string): void {
+type KillCause = 'SWORD' | 'EXPLOSION' | 'TURRET' | 'CRUEL_SUN' | 'SCORCH';
+
+function awardKillCredit(
+  state: MatchState,
+  killerId: string,
+  cause: KillCause,
+  scorchFromUlt = false,
+): void {
   const killer = state.defenders.find((d) => d.id === killerId);
-  if (killer) {
-    killer.scrap += ZOMBIE_KILL_SCRAP;
-    killer.kills += 1;
+  if (!killer) return;
+  killer.scrap += ZOMBIE_KILL_SCRAP;
+  killer.kills += 1;
+
+  // Anti-loop guard: CRUEL SUN blast kills and CRUEL SUN-applied SCR burn ticks NEVER grant ult charge.
+  if (
+    killer.heroId === 'mumei' &&
+    !killer.downed &&
+    killer.ultWindupTimer <= 0 &&
+    cause !== 'CRUEL_SUN' &&
+    !(cause === 'SCORCH' && scorchFromUlt)
+  ) {
+    killer.ultCharge = Math.min(killer.ultMaxCharge, killer.ultCharge + 1);
   }
 }
 
-function executeDash(def: DefenderState): void {
+function clearDefenderTransientStatus(def: DefenderState): void {
+  def.block = 0;
+  def.blockTimer = 0;
+  def.interceptTargetKind = null;
+  def.interceptTargetId = null;
+  def.interceptTimer = 0;
+  def.swingStep = 0;
+  def.swingStepResetTimer = 0;
+  def.ultWindupTimer = 0;
+  def.flawStumbleTimer = 0;
+}
+
+function armWatermelonIntercept(state: MatchState, def: DefenderState, allowPop: boolean): void {
+  if (def.heroId !== 'mumei' || def.downed) return;
+  const maxR = MUMEI_CONFIG.interceptArmRadius;
+
+  let bestKind: InterceptTargetKind | null = null;
+  let bestId: string | null = null;
+  let bestDist = maxR;
+  let bestX = def.x;
+  let bestY = def.y;
+
+  // 1. Keep (closest point on Keep 4x4 footprint)
+  const kx = clamp(def.x, KEEP_MIN_X, KEEP_MAX_X);
+  const ky = clamp(def.y, KEEP_MIN_Y, KEEP_MAX_Y);
+  const dk = dist(def.x, def.y, kx, ky);
+  if (dk <= bestDist) {
+    bestDist = dk;
+    bestKind = 'KEEP';
+    bestId = 'KEEP';
+    bestX = KEEP_CENTER_X;
+    bestY = KEEP_CENTER_Y;
+  }
+
+  // 2. Living Turrets
+  for (const dep of state.deployables) {
+    if (dep.kind !== 'TURRET' || dep.hp <= 0) continue;
+    const dd = dist(def.x, def.y, dep.x, dep.y);
+    if (dd <= bestDist) {
+      bestDist = dd;
+      bestKind = 'TURRET';
+      bestId = dep.id;
+      bestX = dep.x;
+      bestY = dep.y;
+    }
+  }
+
+  // 3. Living co-op Allies
+  for (const mate of state.defenders) {
+    if (mate.id === def.id || mate.downed) continue;
+    const dm = dist(def.x, def.y, mate.x, mate.y);
+    if (dm <= bestDist) {
+      bestDist = dm;
+      bestKind = 'ALLY';
+      bestId = mate.id;
+      bestX = mate.x;
+      bestY = mate.y;
+    }
+  }
+
+  if (bestKind && bestId) {
+    const changed = def.interceptTargetId !== bestId || def.interceptTimer <= 0;
+    def.interceptTargetKind = bestKind;
+    def.interceptTargetId = bestId;
+    def.interceptTimer = MUMEI_CONFIG.interceptDuration;
+    if (allowPop || changed) {
+      pushEvent(state, {
+        kind: 'STATUS_POP',
+        x: bestX,
+        y: bestY - 0.85,
+        label: 'INT',
+        tone: 'GREEN',
+        ttl: 0.55,
+      });
+    }
+  }
+}
+
+function tryWatermelonIntercept(
+  state: MatchState,
+  targetKind: InterceptTargetKind,
+  targetId: string,
+  targetX: number,
+  targetY: number,
+  damage: number,
+): boolean {
+  for (const def of state.defenders) {
+    if (
+      def.heroId === 'mumei' &&
+      !def.downed &&
+      def.interceptTimer > 0 &&
+      def.interceptTargetKind === targetKind &&
+      def.interceptTargetId === targetId
+    ) {
+      // Consume tether on next single-target enemy attack
+      def.interceptTargetKind = null;
+      def.interceptTargetId = null;
+      def.interceptTimer = 0;
+
+      const blocked = Math.min(def.block, damage);
+      def.block -= blocked;
+      if (def.block <= 0) {
+        def.block = 0;
+        def.blockTimer = 0;
+      }
+      const overflow = Math.max(0, damage - blocked);
+
+      pushEvent(state, {
+        kind: 'INTERCEPT',
+        actorId: def.id,
+        fromX: targetX,
+        fromY: targetY,
+        toX: def.x,
+        toY: def.y,
+        blocked: Math.round(blocked),
+        overflow: Math.round(overflow),
+        ttl: 0.35,
+      });
+      pushEvent(state, {
+        kind: 'STATUS_POP',
+        x: def.x,
+        y: def.y - 1.1,
+        label: 'INTERCEPT',
+        tone: 'GREEN',
+        ttl: 0.55,
+      });
+
+      if (overflow > 0) {
+        applyDefenderDamage(state, def, overflow, { isAttack: false, bypassBlock: true });
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function executeDash(state: MatchState, def: DefenderState): void {
+  if (def.flawStumbleTimer > 0 || def.ultWindupTimer > 0) return;
+
   // Independent dash intent: uses current move direction (or facing) without clearing moveX/moveY.
   const moveLen = Math.hypot(def.moveX, def.moveY);
   if (moveLen > 0.01) {
@@ -451,16 +637,63 @@ function executeDash(def: DefenderState): void {
   }
   def.dashTimer = DASH_DURATION;
   def.invulnTimer = Math.max(def.invulnTimer, DASH_IFRAMES);
-  def.dashCooldown = DASH_COOLDOWN;
+  def.dashCooldown = def.heroId === 'mumei' ? MUMEI_CONFIG.dashCooldown : DASH_COOLDOWN;
   def.dashBufferTimer = 0;
   // Dash cancels swing recovery immediately so players can dodge out of melee recovery.
   def.attackCooldown = 0;
+
+  if (def.heroId === 'mumei') {
+    // Rind Guard: brief non-retained BLK + Watermelon Intercept arming
+    def.block = MUMEI_CONFIG.dashBlock;
+    def.blockTimer = MUMEI_CONFIG.blockDuration;
+    pushEvent(state, {
+      kind: 'STATUS_POP',
+      x: def.x,
+      y: def.y - 1.0,
+      label: `BLK +${MUMEI_CONFIG.dashBlock}`,
+      tone: 'GREEN',
+      ttl: 0.55,
+    });
+    armWatermelonIntercept(state, def, false);
+  }
 }
 
-function damageDefender(state: MatchState, defender: DefenderState, damage: number): void {
-  if (defender.downed || defender.invulnTimer > 0) return;
+function applyDefenderDamage(
+  state: MatchState,
+  defender: DefenderState,
+  damage: number,
+  opts: { isAttack: boolean; bypassBlock: boolean } = { isAttack: true, bypassBlock: false },
+): void {
+  if (defender.downed) return;
+  if (opts.isAttack && defender.invulnTimer > 0) return;
   if (!Number.isFinite(damage) || damage <= 0) return;
-  const applied = Math.min(defender.hp, damage);
+
+  if (opts.isAttack && tryWatermelonIntercept(state, 'ALLY', defender.id, defender.x, defender.y, damage)) {
+    return;
+  }
+
+  let remaining = damage;
+  if (!opts.bypassBlock && defender.block > 0) {
+    const absorbed = Math.min(defender.block, remaining);
+    defender.block -= absorbed;
+    remaining -= absorbed;
+    if (defender.block <= 0) {
+      defender.block = 0;
+      defender.blockTimer = 0;
+    }
+    pushEvent(state, {
+      kind: 'STATUS_POP',
+      x: defender.x,
+      y: defender.y - 1.0,
+      label: 'BLK',
+      tone: 'GREEN',
+      ttl: 0.4,
+    });
+  }
+
+  if (remaining <= 0) return;
+
+  const applied = Math.min(defender.hp, remaining);
   defender.hp = Math.max(0, defender.hp - applied);
   pushEvent(state, {
     kind: 'DAMAGE',
@@ -488,6 +721,7 @@ function damageDefender(state: MatchState, defender: DefenderState, damage: numb
     defender.dashBufferTimer = 0;
     defender.bufferedSwingAimAngle = null;
     defender.bufferedSwingManualAim = false;
+    clearDefenderTransientStatus(defender);
     grantDread(state, DIRECTOR_DREAD_DEFENDER_DOWNED);
   }
 }
@@ -495,6 +729,9 @@ function damageDefender(state: MatchState, defender: DefenderState, damage: numb
 function damageKeep(state: MatchState, damage: number): void {
   if (state.keep.hp <= 0) return;
   if (!Number.isFinite(damage) || damage <= 0) return;
+  if (tryWatermelonIntercept(state, 'KEEP', 'KEEP', KEEP_CENTER_X, KEEP_CENTER_Y, damage)) {
+    return;
+  }
   const applied = Math.min(state.keep.hp, damage);
   state.keep.hp = Math.max(0, state.keep.hp - applied);
   state.keep.damageAccum += applied;
@@ -507,6 +744,12 @@ function damageKeep(state: MatchState, damage: number): void {
 function damageDeployableByZombie(state: MatchState, deployable: DeployableState, damage: number): void {
   if (deployable.hp <= 0) return;
   if (!Number.isFinite(damage) || damage <= 0) return;
+  if (
+    deployable.kind === 'TURRET' &&
+    tryWatermelonIntercept(state, 'TURRET', deployable.id, deployable.x, deployable.y, damage)
+  ) {
+    return;
+  }
   deployable.hp -= damage;
   if (deployable.hp <= 0) {
     deployable.hp = 0;
@@ -575,7 +818,7 @@ function detonateBarrelChain(state: MatchState, initialBarrel: DeployableState):
             cause: 'EXPLOSION',
             ttl: 0.25,
           });
-          awardKillScrap(state, barrel.ownerId);
+          awardKillCredit(state, barrel.ownerId, 'EXPLOSION', false);
         }
       }
     }
@@ -612,27 +855,203 @@ function detonateBarrelChain(state: MatchState, initialBarrel: DeployableState):
   }
 }
 
+interface ActiveSwingSpec {
+  tier: 1 | 2 | 3;
+  damage: number;
+  cooldown: number;
+  coneDeg: number;
+  reach: number;
+  knockback: number;
+  maxHits: number;
+  staggerDuration: number;
+  isSolarCleave: boolean;
+  swingStep?: 1 | 2 | 3;
+}
+
+function getActiveSwingSpec(defender: DefenderState): ActiveSwingSpec {
+  if (defender.heroId === 'mumei') {
+    if (defender.swingStep === 2) {
+      const sc = MUMEI_CONFIG.solarCleave;
+      return {
+        tier: 3,
+        damage: sc.damage,
+        cooldown: sc.cooldown,
+        coneDeg: sc.coneDeg,
+        reach: sc.reach,
+        knockback: sc.knockback,
+        maxHits: Number.POSITIVE_INFINITY,
+        staggerDuration: 0,
+        isSolarCleave: true,
+        swingStep: 3,
+      };
+    }
+    const mb = MUMEI_CONFIG.melonBash;
+    return {
+      tier: 1,
+      damage: mb.damage,
+      cooldown: mb.cooldown,
+      coneDeg: mb.coneDeg,
+      reach: mb.reach,
+      knockback: mb.knockback,
+      maxHits: mb.maxHits,
+      staggerDuration: 0,
+      isSolarCleave: false,
+      swingStep: defender.swingStep === 0 ? 1 : 2,
+    };
+  }
+
+  const k = SWORD_TIERS[defender.swordTier];
+  return {
+    tier: defender.swordTier,
+    damage: k.damage,
+    cooldown: 1 / k.attacksPerSecond,
+    coneDeg: k.coneDeg,
+    reach: k.reach,
+    knockback: k.knockback,
+    maxHits: k.maxHits,
+    staggerDuration: k.staggerDuration,
+    isSolarCleave: false,
+  };
+}
+
+/** Resolve Mumei's kill-charged CRUEL SUN live D20 blast. */
+function resolveCruelSun(state: MatchState, caster: DefenderState): void {
+  const cfg = MUMEI_CONFIG.cruelSun;
+  const roll = Math.floor(nextRand(state) * 20) + 1;
+  const bracket = getCruelSunBracket(roll);
+  const success = bracket === 'solid' || bracket === 'big' || bracket === 'nat20';
+  const tx = clamp(caster.ultTargetX, 0.5, ARENA_WIDTH - 0.5);
+  const ty = clamp(caster.ultTargetY, 0.5, ARENA_HEIGHT - 0.5);
+
+  pushEvent(state, {
+    kind: 'CRUEL_SUN_RESULT',
+    actorId: caster.id,
+    x: tx,
+    y: ty,
+    radius: cfg.radius,
+    roll,
+    bracket,
+    success,
+    ttl: 1.4,
+  });
+
+  // Fail brackets: non-attack splash to 1 random other living ally (or Mumei if solo)
+  if (bracket === 'nat1' || bracket === 'oops') {
+    const splashDmg = bracket === 'nat1' ? cfg.nat1.splashDamage : cfg.oops.splashDamage;
+    const otherLiving = state.defenders.filter((d) => d.id !== caster.id && !d.downed);
+    const splashTarget =
+      otherLiving.length > 0
+        ? otherLiving[Math.floor(nextRand(state) * otherLiving.length)]
+        : caster;
+    applyDefenderDamage(state, splashTarget, splashDmg, { isAttack: false, bypassBlock: false });
+
+    if (bracket === 'nat1') {
+      caster.flawStumbleTimer = cfg.nat1.flawStumbleDuration;
+      caster.vx = 0;
+      caster.vy = 0;
+      pushEvent(state, {
+        kind: 'STATUS_POP',
+        x: caster.x,
+        y: caster.y - 1.25,
+        label: 'FLAW',
+        tone: 'PURPLE',
+        ttl: 0.75,
+      });
+      // Fixed non-attack self-DMG bypassing BLK & intercept
+      applyDefenderDamage(state, caster, cfg.nat1.flawSelfDamage, {
+        isAttack: false,
+        bypassBlock: true,
+      });
+    }
+  }
+
+  let enemyDmg = 0;
+  let scorchToAdd = 0;
+  if (bracket === 'oops') {
+    enemyDmg = cfg.oops.enemyDamage;
+  } else if (bracket === 'solid') {
+    enemyDmg = cfg.solid.enemyDamage;
+    scorchToAdd = cfg.solid.scorchStacks;
+  } else if (bracket === 'big') {
+    enemyDmg = cfg.big.enemyDamage;
+    scorchToAdd = cfg.big.scorchStacks;
+  } else if (bracket === 'nat20') {
+    enemyDmg = cfg.nat20.enemyDamage;
+    scorchToAdd = cfg.nat20.scorchStacks;
+  }
+
+  if (enemyDmg <= 0) return;
+
+  for (const z of state.zombies) {
+    if (z.hp <= 0) continue;
+    const dx = z.x - tx;
+    const dy = z.y - ty;
+    const d = Math.hypot(dx, dy);
+    if (d > cfg.radius + z.radius) continue;
+
+    z.hp -= enemyDmg;
+    pushEvent(state, {
+      kind: 'DAMAGE',
+      targetId: z.id,
+      targetKind: 'ZOMBIE',
+      x: z.x,
+      y: z.y,
+      amount: Math.round(enemyDmg),
+      crit: success,
+      ttl: 0.25,
+    });
+
+    if (z.hp <= 0) {
+      z.hp = 0;
+      const nx = d > 1e-5 ? dx / d : 1;
+      const ny = d > 1e-5 ? dy / d : 0;
+      pushEvent(state, {
+        kind: 'ZOMBIE_DEATH',
+        x: z.x,
+        y: z.y,
+        impulseX: nx * 13.5,
+        impulseY: ny * 13.5,
+        frenzied: z.frenzied,
+        cause: 'CRUEL_SUN',
+        ttl: 0.28,
+      });
+      // Anti-loop guard: zero ult charge from CRUEL SUN blast kills
+      awardKillCredit(state, caster.id, 'CRUEL_SUN', true);
+    } else if (scorchToAdd > 0) {
+      z.scorchStacks = Math.min(MUMEI_CONFIG.scorch.maxStacks, z.scorchStacks + scorchToAdd);
+      z.scorchFromUlt = true;
+      z.scorchSourceOwnerId = caster.id;
+      if (z.scorchTickTimer <= 0) {
+        z.scorchTickTimer = MUMEI_CONFIG.scorch.tickInterval;
+      }
+    }
+  }
+}
+
 /** Execute a defender's sword swing (hitting zombies in cone + igniting barrels in cone). */
 function performSwordSwing(state: MatchState, defender: DefenderState, swingAngle: number): void {
-  const spec = SWORD_TIERS[defender.swordTier];
+  const spec = getActiveSwingSpec(defender);
   const halfConeRad = ((spec.coneDeg * Math.PI) / 180) * 0.5;
 
   defender.facingAngle = swingAngle;
-  defender.attackCooldown = 1 / spec.attacksPerSecond;
+  defender.attackCooldown = spec.cooldown;
 
   pushEvent(state, {
     kind: 'SLASH',
     actorId: defender.id,
+    heroId: defender.heroId,
+    swingStep: spec.swingStep,
+    isSolarCleave: spec.isSolarCleave,
     x: defender.x,
     y: defender.y,
     angle: swingAngle,
     coneDeg: spec.coneDeg,
     reach: spec.reach,
-    tier: defender.swordTier,
-    ttl: 0.18,
+    tier: spec.tier,
+    ttl: spec.isSolarCleave ? 0.24 : 0.18,
   });
 
-  // 1. Gather living zombies inside sword reach & cone, sorted nearest-first for T1 maxHits cap
+  // 1. Gather living zombies inside sword reach & cone, sorted nearest-first for maxHits cap
   const candidates: Array<{ zombie: ZombieState; distance: number }> = [];
   for (const z of state.zombies) {
     if (z.hp <= 0) continue;
@@ -654,15 +1073,17 @@ function performSwordSwing(state: MatchState, defender: DefenderState, swingAngl
 
   for (const { zombie } of hitsToApply) {
     if (zombie.hp <= 0) continue;
-    zombie.hp -= spec.damage;
+    const markBonus = (zombie.markStacks || 0) * MUMEI_CONFIG.mark.bonusDamagePerStack;
+    const totalDamage = spec.damage + markBonus;
+    zombie.hp -= totalDamage;
     pushEvent(state, {
       kind: 'DAMAGE',
       targetId: zombie.id,
       targetKind: 'ZOMBIE',
       x: zombie.x,
       y: zombie.y,
-      amount: Math.round(spec.damage),
-      crit: spec.tier === 3,
+      amount: Math.round(totalDamage),
+      crit: spec.isSolarCleave || spec.tier === 3 || markBonus > 0,
       ttl: 0.2,
     });
 
@@ -680,14 +1101,51 @@ function performSwordSwing(state: MatchState, defender: DefenderState, swingAngl
     zombie.x = pos.x;
     zombie.y = pos.y;
 
-    // T3 Greatsword stagger
+    // Classic Knight T3 Greatsword stagger
     if (spec.staggerDuration > 0) {
       zombie.staggerTimer = Math.max(zombie.staggerTimer, spec.staggerDuration);
     }
 
-    // Increment combo & refresh sword tier
+    // Mumei MRK / SCR application & MRK+SCR stagger/interrupt payoff
+    if (defender.heroId === 'mumei') {
+      if (spec.isSolarCleave) {
+        const hadUltScorch = zombie.scorchStacks > 0 && zombie.scorchFromUlt;
+        zombie.scorchStacks = Math.min(
+          MUMEI_CONFIG.scorch.maxStacks,
+          zombie.scorchStacks + MUMEI_CONFIG.solarCleave.scorchStacksApplied,
+        );
+        zombie.scorchSourceOwnerId = defender.id;
+        zombie.scorchFromUlt = hadUltScorch;
+        if (zombie.scorchTickTimer <= 0) {
+          zombie.scorchTickTimer = MUMEI_CONFIG.scorch.tickInterval;
+        }
+      } else {
+        zombie.markStacks = Math.min(
+          MUMEI_CONFIG.mark.maxStacks,
+          zombie.markStacks + MUMEI_CONFIG.melonBash.markStacksApplied,
+        );
+        zombie.markDecayTimer = MUMEI_CONFIG.mark.decayInterval;
+      }
+
+      if (zombie.hp > 0 && zombie.markStacks > 0 && zombie.scorchStacks > 0) {
+        zombie.staggerTimer = Math.max(zombie.staggerTimer, MUMEI_CONFIG.comboStaggerDuration);
+        zombie.attackCooldown = Math.max(zombie.attackCooldown, ZOMBIE_ATTACK_INTERVAL);
+        pushEvent(state, {
+          kind: 'STATUS_POP',
+          x: zombie.x,
+          y: zombie.y - 1.2,
+          label: 'STAGGER',
+          tone: 'GOLD',
+          ttl: 0.55,
+        });
+      }
+    }
+
+    // Increment combo & refresh Knight sword tier
     defender.combo += 1;
-    defender.swordTier = getSwordTier(defender.combo);
+    if (defender.heroId === 'knight') {
+      defender.swordTier = getSwordTier(defender.combo);
+    }
 
     if (zombie.hp <= 0) {
       zombie.hp = 0;
@@ -702,8 +1160,14 @@ function performSwordSwing(state: MatchState, defender: DefenderState, swingAngl
         cause: 'SWORD',
         ttl: 0.25,
       });
-      awardKillScrap(state, defender.id);
+      awardKillCredit(state, defender.id, 'SWORD', false);
     }
+  }
+
+  // Advance Mumei 3-hit swing step (Melon Bash -> Melon Bash -> Solar Cleave)
+  if (defender.heroId === 'mumei') {
+    defender.swingStep = ((defender.swingStep + 1) % 3) as 0 | 1 | 2;
+    defender.swingStepResetTimer = MUMEI_CONFIG.swingStepResetTime;
   }
 
   // 2. Ignite barrels inside sword cone (starts 0.4s fuse telegraph)
@@ -795,7 +1259,7 @@ function step2ProcessCommands(state: MatchState): void {
 
     if (cmd.type === 'DEF_SWING') {
       const def = state.defenders.find((d) => d.id === cmd.actorId);
-      if (!def || def.downed) continue;
+      if (!def || def.downed || def.flawStumbleTimer > 0 || def.ultWindupTimer > 0) continue;
 
       // Independent per-tick swing intent + 140ms input buffer: NEVER modifies moveX/moveY/vx/vy.
       def.swingRequested = true;
@@ -812,6 +1276,58 @@ function step2ProcessCommands(state: MatchState): void {
       } else {
         def.bufferedSwingAimAngle = null;
       }
+      continue;
+    }
+
+    if (cmd.type === 'DEF_ULT') {
+      const def = state.defenders.find((d) => d.id === cmd.actorId);
+      if (
+        !def ||
+        def.heroId !== 'mumei' ||
+        def.downed ||
+        def.ultWindupTimer > 0 ||
+        def.flawStumbleTimer > 0 ||
+        def.ultCharge < def.ultMaxCharge
+      ) {
+        continue;
+      }
+
+      // Reset charge AFTER pre-check passes; pick nearest living enemy within autoTargetRange or caster pos
+      def.ultCharge = 0;
+      def.attackCooldown = 0;
+      def.swingBufferTimer = 0;
+      def.swingRequested = false;
+
+      let tx = def.x;
+      let ty = def.y;
+      if (
+        cmd.targetX !== undefined &&
+        cmd.targetY !== undefined &&
+        Number.isFinite(cmd.targetX) &&
+        Number.isFinite(cmd.targetY)
+      ) {
+        tx = clamp(cmd.targetX, 0.5, ARENA_WIDTH - 0.5);
+        ty = clamp(cmd.targetY, 0.5, ARENA_HEIGHT - 0.5);
+      } else {
+        let bestZ: ZombieState | null = null;
+        let bestD = MUMEI_CONFIG.cruelSun.autoTargetRange;
+        for (const z of state.zombies) {
+          if (z.hp <= 0) continue;
+          const d = dist(def.x, def.y, z.x, z.y);
+          if (d <= bestD) {
+            bestD = d;
+            bestZ = z;
+          }
+        }
+        if (bestZ) {
+          tx = bestZ.x;
+          ty = bestZ.y;
+        }
+      }
+
+      def.ultTargetX = tx;
+      def.ultTargetY = ty;
+      def.ultWindupTimer = MUMEI_CONFIG.cruelSun.windupDuration;
       continue;
     }
 
@@ -844,10 +1360,10 @@ function step2ProcessCommands(state: MatchState): void {
 
     if (cmd.type === 'DASH' || cmd.type === 'DEF_DASH') {
       const def = state.defenders.find((d) => d.id === cmd.actorId);
-      if (!def || def.downed) continue;
+      if (!def || def.downed || def.flawStumbleTimer > 0 || def.ultWindupTimer > 0) continue;
 
       if (def.dashCooldown <= 0 && def.dashTimer <= 0) {
-        executeDash(def);
+        executeDash(state, def);
       } else {
         // 140ms dash input buffer so taps pressed just before readiness fire on frame 1
         def.dashBufferTimer = DASH_INPUT_BUFFER;
@@ -1040,9 +1556,66 @@ function step4Defenders(state: MatchState, dt: number): void {
     if (def.swingBufferTimer > 0) def.swingBufferTimer = Math.max(0, def.swingBufferTimer - dt);
     if (def.dashBufferTimer > 0) def.dashBufferTimer = Math.max(0, def.dashBufferTimer - dt);
 
+    // Mumei transient status timers (non-retained BLK, Watermelon Intercept, 3-hit swing step reset)
+    if (def.blockTimer > 0) {
+      def.blockTimer = Math.max(0, def.blockTimer - dt);
+      if (def.blockTimer <= 0) {
+        def.block = 0;
+      }
+    }
+    if (def.interceptTimer > 0) {
+      def.interceptTimer = Math.max(0, def.interceptTimer - dt);
+      if (def.interceptTimer <= 0) {
+        def.interceptTargetKind = null;
+        def.interceptTargetId = null;
+      }
+    }
+    if (def.swingStepResetTimer > 0) {
+      def.swingStepResetTimer = Math.max(0, def.swingStepResetTimer - dt);
+      if (def.swingStepResetTimer <= 0) {
+        def.swingStep = 0;
+      }
+    }
+
+    // Weak in the Knees (FLAW): brief 0.5s comic stumble freeze, then clears cleanly
+    if (def.flawStumbleTimer > 0) {
+      def.flawStumbleTimer = Math.max(0, def.flawStumbleTimer - dt);
+      def.vx = 0;
+      def.vy = 0;
+      def.swingRequested = false;
+      def.swingBufferTimer = 0;
+      def.dashBufferTimer = 0;
+      continue;
+    }
+
+    // CRUEL SUN wind-up: slowed 0.4x movement, suppresses swings/dash, resolves on 0
+    if (def.ultWindupTimer > 0) {
+      def.ultWindupTimer = Math.max(0, def.ultWindupTimer - dt);
+      const posW = { x: def.x, y: def.y };
+      const slowSpeed = DEFENDER_SPEED * MUMEI_CONFIG.cruelSun.windupMoveMult;
+      def.vx = def.moveX * slowSpeed;
+      def.vy = def.moveY * slowSpeed;
+      if (Math.abs(def.moveX) > 1e-4 || Math.abs(def.moveY) > 1e-4) {
+        posW.x += def.vx * dt;
+        posW.y += def.vy * dt;
+      } else {
+        def.vx = 0;
+        def.vy = 0;
+      }
+      resolveStaticCollisions(posW, def.radius, state.deployables);
+      def.x = Number.isFinite(posW.x) ? posW.x : def.x;
+      def.y = Number.isFinite(posW.y) ? posW.y : def.y;
+      def.swingRequested = false;
+
+      if (def.ultWindupTimer <= 0) {
+        resolveCruelSun(state, def);
+      }
+      continue;
+    }
+
     // Fire buffered dash on exact frame of readiness (cancels swing recovery immediately)
     if (def.dashBufferTimer > 0 && def.dashCooldown <= 0 && def.dashTimer <= 0) {
-      executeDash(def);
+      executeDash(state, def);
     }
 
     // Movement or Dash burst (zero acceleration ramp, zero deceleration friction, never frozen by swings)
@@ -1083,13 +1656,18 @@ function step4Defenders(state: MatchState, dt: number): void {
     def.x = Number.isFinite(pos.x) ? pos.x : def.x;
     def.y = Number.isFinite(pos.y) ? pos.y : def.y;
 
+    // Dashing past Keep / Turret / living Ally arms Watermelon Intercept on closest target
+    if (def.dashTimer > 0 && def.heroId === 'mumei') {
+      armWatermelonIntercept(state, def, false);
+    }
+
     // Auto-attack swings automatically when any living zombie is in active sword reach (even while moving).
     // Independent DEF_SWING / swingBufferTimer / manualAttack triggers swing without affecting movement.
     const swingIntent = def.swingRequested || def.swingBufferTimer > 0 || def.manualAttack;
     def.swingRequested = false;
 
     if (def.attackCooldown <= 0) {
-      const spec = SWORD_TIERS[def.swordTier];
+      const spec = getActiveSwingSpec(def);
       let nearestInReach: ZombieState | null = null;
       let nearestInReachDist = Number.POSITIVE_INFINITY;
       let nearestKiteTarget: ZombieState | null = null;
@@ -1174,15 +1752,17 @@ function step5Deployables(state: MatchState, dt: number): void {
     if (nearest) {
       dep.aimAngle = Math.atan2(nearest.y - dep.y, nearest.x - dep.x);
       dep.fireCooldown = turretCfg.fireInterval;
-      nearest.hp -= turretCfg.damage;
+      const markBonus = (nearest.markStacks || 0) * MUMEI_CONFIG.mark.bonusDamagePerStack;
+      const boltDamage = turretCfg.damage + markBonus;
+      nearest.hp -= boltDamage;
       pushEvent(state, {
         kind: 'DAMAGE',
         targetId: nearest.id,
         targetKind: 'ZOMBIE',
         x: nearest.x,
         y: nearest.y,
-        amount: Math.round(turretCfg.damage),
-        crit: false,
+        amount: Math.round(boltDamage),
+        crit: markBonus > 0,
         ttl: 0.2,
       });
       pushEvent(state, {
@@ -1210,22 +1790,77 @@ function step5Deployables(state: MatchState, dt: number): void {
           cause: 'TURRET',
           ttl: 0.25,
         });
-        awardKillScrap(state, dep.ownerId);
+        awardKillCredit(state, dep.ownerId, 'TURRET', false);
       }
     }
   }
 }
 
-/** Step 6: Update Zombies (targeting, direct steering, Barricade chewing, Keep & Defender attacks). */
+/** Step 6: Update Zombies (MRK/SCR status decay & burn, targeting, steering, attacks). */
 function step6Zombies(state: MatchState, dt: number): void {
   const callbacks = {
-    onDamageDefender: (defender: DefenderState, dmg: number) => damageDefender(state, defender, dmg),
+    onDamageDefender: (defender: DefenderState, dmg: number) =>
+      applyDefenderDamage(state, defender, dmg, { isAttack: true, bypassBlock: false }),
     onDamageKeep: (dmg: number) => damageKeep(state, dmg),
     onDamageDeployable: (dep: DeployableState, dmg: number) => damageDeployableByZombie(state, dep, dmg),
   };
 
   for (const z of state.zombies) {
     if (z.hp <= 0) continue;
+
+    // MRK decay (1 stack every 4.0s)
+    if (z.markStacks > 0) {
+      z.markDecayTimer -= dt;
+      if (z.markDecayTimer <= 0) {
+        z.markStacks = Math.max(0, z.markStacks - 1);
+        z.markDecayTimer = z.markStacks > 0 ? MUMEI_CONFIG.mark.decayInterval : 0;
+      }
+    }
+
+    // SCR burn DoT (tickDMG * stacks every 1.5s, isAttack: false, then decay 1 stack)
+    if (z.scorchStacks > 0) {
+      z.scorchTickTimer -= dt;
+      if (z.scorchTickTimer <= 0) {
+        const burnDmg = MUMEI_CONFIG.scorch.tickDamagePerStack * z.scorchStacks;
+        z.hp -= burnDmg;
+        pushEvent(state, {
+          kind: 'DAMAGE',
+          targetId: z.id,
+          targetKind: 'ZOMBIE',
+          x: z.x,
+          y: z.y,
+          amount: Math.round(burnDmg),
+          crit: false,
+          ttl: 0.2,
+        });
+        z.scorchStacks = Math.max(0, z.scorchStacks - 1);
+        const wasFromUlt = z.scorchFromUlt;
+        const ownerId = z.scorchSourceOwnerId ?? '';
+        if (z.hp <= 0) {
+          z.hp = 0;
+          pushEvent(state, {
+            kind: 'ZOMBIE_DEATH',
+            x: z.x,
+            y: z.y,
+            impulseX: 0,
+            impulseY: -3.0,
+            frenzied: z.frenzied,
+            cause: 'SCORCH',
+            ttl: 0.25,
+          });
+          awardKillCredit(state, ownerId, 'SCORCH', wasFromUlt);
+          continue;
+        }
+        if (z.scorchStacks > 0) {
+          z.scorchTickTimer = MUMEI_CONFIG.scorch.tickInterval;
+        } else {
+          z.scorchTickTimer = 0;
+          z.scorchFromUlt = false;
+          z.scorchSourceOwnerId = null;
+        }
+      }
+    }
+
     stepZombiePathingAndCombat(state, z, dt, callbacks);
   }
   resolveZombiePairwiseSeparation(state);
@@ -1265,6 +1900,10 @@ function step7CleanupAndEndConditions(state: MatchState, dt: number): void {
       state.zombies = [];
       state.telegraphs = [];
       state.frenzyZones = [];
+      // Clear transient Mumei combat statuses on wave end while carrying over ultCharge!
+      for (const def of state.defenders) {
+        clearDefenderTransientStatus(def);
+      }
     }
   } else if (state.phase === 'PREP' && state.phaseTimer <= 0) {
     state.phase = 'SIEGE';

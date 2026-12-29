@@ -13,6 +13,7 @@ import {
   KEEP_MIN_X,
   KEEP_MIN_Y,
   KEEP_SIZE,
+  MUMEI_CONFIG,
   TILE_SIZE,
   type DefenderState,
   type DeployableKind,
@@ -116,6 +117,8 @@ export class GameRenderer {
   private damageCursor = 0;
   private lastSeenTick = -1;
   private lastFrameAt = 0;
+  private hitStopTimer = 0;
+  private solarFlashAlpha = 0;
 
   private debugEnabled = false;
   private avgFrameMs = 16.67;
@@ -215,6 +218,8 @@ export class GameRenderer {
     this.lastSeenTick = -1;
     this.prevSnapshot = null;
     this.damageCursor = 0;
+    this.hitStopTimer = 0;
+    this.solarFlashAlpha = 0;
     for (let i = 0; i < this.damageNumbers.length; i++) {
       this.damageNumbers[i].active = false;
     }
@@ -301,6 +306,9 @@ export class GameRenderer {
           this.zombieHitFlashUntil.set(ev.targetId, now + ZOMBIE_HIT_FLASH_MS);
         }
         this.spawnDamageNumber(ev.x, ev.y, ev.amount, ev.targetKind, ev.crit, ev.id);
+      } else if (ev.kind === 'CRUEL_SUN_RESULT' && ev.success) {
+        this.hitStopTimer = MUMEI_CONFIG.cruelSun.hitStopDuration;
+        this.solarFlashAlpha = ev.bracket === 'nat20' ? 0.36 : ev.bracket === 'big' ? 0.24 : 0.16;
       }
     }
 
@@ -448,11 +456,21 @@ export class GameRenderer {
       this.avgFrameMs = lerp(this.avgFrameMs, Math.min(rawFrameMs, 100), 0.1);
     }
 
+    // Visual hit-stop for CRUEL SUN solar flare impacts (zero sim delay)
+    let physDt = frameDt;
+    if (this.hitStopTimer > 0) {
+      this.hitStopTimer = Math.max(0, this.hitStopTimer - frameDt);
+      physDt = frameDt * 0.12;
+    }
+    if (this.solarFlashAlpha > 0) {
+      this.solarFlashAlpha = Math.max(0, this.solarFlashAlpha - frameDt * 1.4);
+    }
+
     // Step visual 2D sword spring physics, articulated zombie ragdolls, and pooled damage numbers
-    this.swordPhysics.step(interpDefenders, frameDt);
+    this.swordPhysics.step(interpDefenders, physDt);
     this.swordPhysics.prune(new Set(interpDefenders.map((d) => d.id)));
-    this.ragdolls.step(frameDt);
-    this.stepDamageNumbers(frameDt);
+    this.ragdolls.step(physDt);
+    this.stepDamageNumbers(physDt);
 
     // Camera locks tightly to local hero (Director pans manually)
     let localHero: DefenderState | null = null;
@@ -491,8 +509,9 @@ export class GameRenderer {
     // 4. Build / Director placement preview (ground layer)
     this.drawPlacementPreview(ctx, snap, overlay);
 
-    // 4b. Ground-layer ragdoll shadows & pixel impact droplets
+    // 4b. Ground-layer ragdoll shadows & pixel impact droplets + Watermelon Intercept tethers
     this.drawRagdollGroundEffects(ctx);
+    this.drawInterceptTethers(ctx, snap, interpDefenders, now);
 
     // 5. Y-sorted 3/4 entities + pixel sprites + fallen articulated ragdolls
     const drawList: DrawItem[] = [];
@@ -540,11 +559,19 @@ export class GameRenderer {
       item.draw(ctx);
     }
 
-    // 6. Combat VFX (Crisp slash arcs, explosions, turret tracers, pooled damage numbers)
+    // 6. Combat VFX (Crisp slash arcs, explosions, tracers, CRUEL SUN, pooled damage numbers)
     this.drawEvents(ctx, snap);
     this.drawDamageNumbers(ctx);
 
     ctx.restore();
+
+    // 6b. Crisp solar flare screen flash (no gradient allocation)
+    if (this.solarFlashAlpha > 0.01) {
+      ctx.save();
+      ctx.fillStyle = `rgba(253, 224, 71, ${this.solarFlashAlpha.toFixed(3)})`;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+    }
 
     // 7. Cached low-HP pulsing screen-edge danger vignette
     if (localHero && !localHero.downed && localHero.hp / Math.max(1, localHero.maxHp) < 0.3) {
@@ -582,6 +609,59 @@ export class GameRenderer {
         17,
         insets.top + 15,
       );
+      ctx.restore();
+    }
+  }
+
+  private drawInterceptTethers(
+    ctx: CanvasRenderingContext2D,
+    snap: MatchSnapshot,
+    defenders: DefenderState[],
+    now: number,
+  ): void {
+    for (let i = 0; i < defenders.length; i++) {
+      const def = defenders[i];
+      if (def.heroId !== 'mumei' || def.downed || def.interceptTimer <= 0 || !def.interceptTargetId) {
+        continue;
+      }
+      let tx: number | null = null;
+      let ty: number | null = null;
+      if (def.interceptTargetKind === 'KEEP') {
+        tx = KEEP_CENTER_X;
+        ty = KEEP_CENTER_Y;
+      } else if (def.interceptTargetKind === 'TURRET') {
+        const dep = snap.deployables.find((d) => d.id === def.interceptTargetId);
+        if (dep) {
+          tx = dep.x;
+          ty = dep.y;
+        }
+      } else if (def.interceptTargetKind === 'ALLY') {
+        const mate = defenders.find((m) => m.id === def.interceptTargetId && !m.downed);
+        if (mate) {
+          tx = mate.x;
+          ty = mate.y;
+        }
+      }
+      if (tx === null || ty === null) continue;
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.85)';
+      ctx.lineWidth = 0.08;
+      ctx.setLineDash([0.28, 0.2]);
+      ctx.lineDashOffset = -(now * 0.004);
+      ctx.beginPath();
+      ctx.moveTo(def.x, def.y - 0.35);
+      ctx.lineTo(tx, ty - 0.35);
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+      ctx.strokeStyle = 'rgba(244, 114, 182, 0.9)';
+      ctx.lineWidth = 0.06;
+      ctx.beginPath();
+      ctx.arc(tx, ty - 0.1, def.interceptTargetKind === 'KEEP' ? 2.45 : 0.72, 0, Math.PI * 2);
+      ctx.stroke();
+
+      this.drawWorldPillLabel(ctx, tx, ty - (def.interceptTargetKind === 'KEEP' ? 2.1 : 1.05), 'INT', '#34d399', '#a7f3d0');
       ctx.restore();
     }
   }
@@ -646,8 +726,8 @@ export class GameRenderer {
     textColor: string,
   ): void {
     ctx.font = '800 0.34px ui-sans-serif, system-ui, sans-serif';
-    const w = Math.max(2.2, ctx.measureText(text).width + 0.5);
-    const h = 0.56;
+    const w = Math.max(1.2, ctx.measureText(text).width + 0.44);
+    const h = 0.52;
     ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
     ctx.strokeStyle = borderColor;
     ctx.lineWidth = 0.06;
@@ -684,12 +764,12 @@ export class GameRenderer {
       ctx.arc(zone.x, zone.y, zone.radius - 0.18, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ratio);
       ctx.stroke();
 
-      // Clear world-space pill label so players immediately read what purple zone means
+      // Crisp world-space pill label (zero Unicode emojis)
       this.drawWorldPillLabel(
         ctx,
         zone.x,
         zone.y - zone.radius + 0.42,
-        '⚡ ZOMBIE FRENZY (+35% SPD)',
+        'FRENZY (+35% SPD)',
         '#e879f9',
         '#f5d0fe',
       );
@@ -757,10 +837,10 @@ export class GameRenderer {
         ctx.setLineDash([]);
       }
 
-      // Label + countdown timer
+      // Label + countdown timer (zero Unicode emojis)
       const title =
         tel.kind === 'FRENZY'
-          ? '⚡ FRENZY BUFF'
+          ? 'FRENZY BUFF'
           : tel.kind === 'HORDE_12'
             ? 'HORDE ×12'
             : tel.kind === 'PACK_5'
@@ -1140,10 +1220,17 @@ export class GameRenderer {
     now: number,
   ): void {
     const r = def.radius;
+    const isMumei = def.heroId === 'mumei';
     const speed = Math.hypot(def.vx, def.vy);
     const moving = speed > 0.35;
     const invulnFlash = def.invulnTimer > 0 && Math.floor(now / 45) % 2 === 0;
-    const spriteSet = isLocal ? this.atlas.localDefender : this.atlas.allyDefender;
+    const spriteSet = isMumei
+      ? isLocal
+        ? this.atlas.mumeiDefender
+        : this.atlas.mumeiAllyDefender
+      : isLocal
+        ? this.atlas.localDefender
+        : this.atlas.allyDefender;
     const flipX = Math.cos(def.facingAngle) < -0.15;
 
     // Ground shadow
@@ -1152,14 +1239,58 @@ export class GameRenderer {
     ctx.ellipse(def.x, def.y + 0.08, r * 1.15, r * 0.65, 0, 0, Math.PI * 2);
     ctx.fill();
 
+    // Rind Guard green/pink block aura
+    if (!def.downed && def.block > 0) {
+      ctx.save();
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 0.09;
+      ctx.beginPath();
+      ctx.ellipse(def.x, def.y + 0.04, r * 1.55, r * 0.92, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(244, 114, 182, 0.65)';
+      ctx.lineWidth = 0.05;
+      ctx.beginPath();
+      ctx.ellipse(def.x, def.y + 0.04, r * 1.72, r * 1.05, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // CRUEL SUN wind-up ground target ring
+    if (isMumei && !def.downed && def.ultWindupTimer > 0) {
+      const progress = clamp(
+        1 - def.ultWindupTimer / Math.max(0.01, MUMEI_CONFIG.cruelSun.windupDuration),
+        0,
+        1,
+      );
+      const rad = MUMEI_CONFIG.cruelSun.radius;
+      ctx.save();
+      ctx.fillStyle = 'rgba(251, 191, 36, 0.14)';
+      ctx.beginPath();
+      ctx.arc(def.ultTargetX, def.ultTargetY, rad, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 0.12;
+      ctx.setLineDash([0.4, 0.25]);
+      ctx.beginPath();
+      ctx.arc(def.ultTargetX, def.ultTargetY, rad, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(249, 115, 22, 0.26)';
+      ctx.beginPath();
+      ctx.arc(def.ultTargetX, def.ultTargetY, rad * progress, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
     const swordPose = this.swordPhysics.getSwordPose(def.id);
-    const bobY = def.downed ? 0 : swordPose ? swordPose.bobY : Math.sin(now * 0.005) * 0.03;
+    const stumbling = def.flawStumbleTimer > 0;
+    const bobY = def.downed || stumbling ? 0 : swordPose ? swordPose.bobY : Math.sin(now * 0.005) * 0.03;
 
     // Choose animation frame
     let frame: HTMLCanvasElement;
     if (def.downed) {
       frame = spriteSet.downed;
-    } else if (moving) {
+    } else if (moving && !stumbling) {
       const idx = Math.floor(now / 110) % spriteSet.walk.length;
       frame = spriteSet.walk[idx];
     } else {
@@ -1171,11 +1302,13 @@ export class GameRenderer {
     const spriteH = def.downed ? 1.12 : 1.62;
     const spriteW = spriteH * aspect;
 
-    // Draw Guardian Tales chibi knight sprite anchored at feet (def.x, def.y + 0.14)
+    // Draw Guardian Tales chibi knight / Mumei sprite anchored at feet (def.x, def.y + 0.14)
     ctx.save();
     ctx.imageSmoothingEnabled = false;
     ctx.translate(def.x, def.y + 0.14 + bobY);
-    if (flipX) {
+    if (stumbling) {
+      ctx.scale(flipX ? -1.12 : 1.12, 0.78);
+    } else if (flipX) {
       ctx.scale(-1, 1);
     }
     if (invulnFlash) {
@@ -1184,19 +1317,60 @@ export class GameRenderer {
     ctx.drawImage(frame, -spriteW * 0.5, -spriteH + 0.06, spriteW, spriteH);
     ctx.restore();
 
+    // Cartoon soot puffs & FLAW tag on Weak in the Knees
+    if (stumbling && !def.downed) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(71, 85, 105, 0.75)';
+      ctx.beginPath();
+      ctx.arc(def.x - 0.36, def.y - 0.45, 0.16, 0, Math.PI * 2);
+      ctx.arc(def.x + 0.32, def.y - 0.72, 0.13, 0, Math.PI * 2);
+      ctx.arc(def.x + 0.08, def.y - 1.02, 0.11, 0, Math.PI * 2);
+      ctx.fill();
+      this.drawWorldPillLabel(ctx, def.x, def.y - 2.28, 'FLAW', '#c084fc', '#f3e8ff');
+      ctx.restore();
+    }
+
+    // Miniature rising sun overhead during CRUEL SUN wind-up
+    if (isMumei && !def.downed && def.ultWindupTimer > 0) {
+      const progress = clamp(
+        1 - def.ultWindupTimer / Math.max(0.01, MUMEI_CONFIG.cruelSun.windupDuration),
+        0,
+        1,
+      );
+      const sunR = 0.42 + progress * 0.42;
+      const sunY = def.y - 2.05 - progress * 0.45;
+      ctx.save();
+      ctx.fillStyle = 'rgba(249, 115, 22, 0.45)';
+      ctx.beginPath();
+      ctx.arc(def.x, sunY, sunR * 1.45, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fb923c';
+      ctx.beginPath();
+      ctx.arc(def.x, sunY, sunR * 1.15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(def.x, sunY, sunR * 0.72, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
     if (!def.downed) {
       const activeAngle = swordPose ? swordPose.angle : def.facingAngle;
       const recoil = swordPose ? swordPose.recoil : 0;
 
       // Tapered blade smear trail during physics sword swings (batched save/restore)
       if (swordPose && swordPose.trail.length >= 2) {
-        const trailColor =
-          def.swordTier === 3
+        const trailColor = isMumei
+          ? def.swingStep === 0
+            ? '251, 146, 60'
+            : '253, 224, 71'
+          : def.swordTier === 3
             ? '255, 110, 82'
             : def.swordTier === 2
               ? '250, 214, 90'
               : '236, 244, 255';
-        const widthBase = def.swordTier === 3 ? 0.34 : def.swordTier === 2 ? 0.24 : 0.16;
+        const widthBase = isMumei ? 0.3 : def.swordTier === 3 ? 0.34 : def.swordTier === 2 ? 0.24 : 0.16;
         ctx.save();
         ctx.lineCap = 'round';
         for (let i = 0; i < swordPose.trail.length - 1; i++) {
@@ -1212,8 +1386,8 @@ export class GameRenderer {
         ctx.restore();
       }
 
-      // Physics-driven tiered pixel sword rotated around grip pivot
-      const sword = this.atlas.swords[def.swordTier];
+      // Physics-driven tiered pixel sword (or Mumei's golden-orange solar greatsword)
+      const sword = isMumei ? this.atlas.mumeiSolarSword : this.atlas.swords[def.swordTier];
       const worldPerPx = sword.worldLength / Math.max(1, sword.width - sword.pivotX);
       const drawW = sword.width * worldPerPx;
       const drawH = sword.height * worldPerPx;
@@ -1247,6 +1421,14 @@ export class GameRenderer {
       ctx.strokeRect(def.x - 0.62, def.y - 1.77, 1.24, 0.22);
       ctx.fillStyle = hpColor;
       ctx.fillRect(def.x - 0.58, def.y - 1.73, 1.16 * hpRatio, 0.14);
+
+      // Inline teal BLK shield overlay & compact text pill
+      if (def.block > 0) {
+        const blkRatio = clamp(def.block / Math.max(1, MUMEI_CONFIG.dashBlock), 0, 1);
+        ctx.fillStyle = '#2dd4bf';
+        ctx.fillRect(def.x - 0.58, def.y - 1.84, 1.16 * blkRatio, 0.07);
+        this.drawWorldPillLabel(ctx, def.x, def.y - 2.34, `BLK ${Math.ceil(def.block)}`, '#2dd4bf', '#ccfbf1');
+      }
     } else {
       // Downed revive progress ring
       ctx.save();
@@ -1326,11 +1508,34 @@ export class GameRenderer {
       ctx.globalAlpha = 0.45;
       ctx.fillStyle = '#fef08a';
       ctx.fillRect(-spriteW * 0.32, -spriteH * 0.85, spriteW * 0.64, spriteH * 0.78);
+    } else if (z.scorchStacks > 0 && Math.floor(now / 120) % 2 === 0) {
+      ctx.globalAlpha = 0.25;
+      ctx.fillStyle = '#f97316';
+      ctx.fillRect(-spriteW * 0.32, -spriteH * 0.82, spriteW * 0.64, spriteH * 0.74);
     }
     ctx.restore();
 
     if (z.hp < z.maxHp) {
       this.drawWorldBar(ctx, z.x - 0.45, z.y - 1.52, 0.9, 0.12, z.hp / z.maxHp, '#ef4444');
+    }
+
+    // Crisp text status pills for MRK and SCR (zero Unicode emojis)
+    if (z.markStacks > 0 || z.scorchStacks > 0) {
+      const yBadge = z.y - (z.hp < z.maxHp ? 1.82 : 1.66);
+      if (z.markStacks > 0 && z.scorchStacks > 0) {
+        this.drawWorldPillLabel(
+          ctx,
+          z.x,
+          yBadge,
+          `MRK ${z.markStacks} | SCR ${z.scorchStacks}`,
+          '#fbbf24',
+          '#fef08a',
+        );
+      } else if (z.markStacks > 0) {
+        this.drawWorldPillLabel(ctx, z.x, yBadge, `MRK ${z.markStacks}`, '#38bdf8', '#e0f2fe');
+      } else {
+        this.drawWorldPillLabel(ctx, z.x, yBadge, `SCR ${z.scorchStacks}`, '#fb923c', '#ffedd5');
+      }
     }
   }
 
@@ -1339,19 +1544,25 @@ export class GameRenderer {
       const ev = snap.events[i];
       if (ev.kind === 'SLASH') {
         const halfRad = ((ev.coneDeg * Math.PI) / 180) * 0.5;
-        const alpha = clamp(ev.ttl / 0.18, 0, 1);
-        const color =
-          ev.tier === 3
-            ? `rgba(251, 146, 60, ${0.24 * alpha})`
-            : ev.tier === 2
-              ? `rgba(250, 204, 21, ${0.21 * alpha})`
-              : `rgba(226, 232, 240, ${0.18 * alpha})`;
-        const rimColor =
-          ev.tier === 3
-            ? `rgba(255, 237, 213, ${0.95 * alpha})`
-            : ev.tier === 2
-              ? `rgba(254, 240, 138, ${0.92 * alpha})`
-              : `rgba(248, 250, 252, ${0.9 * alpha})`;
+        const alpha = clamp(ev.ttl / (ev.isSolarCleave ? 0.24 : 0.18), 0, 1);
+        const color = ev.isSolarCleave
+          ? `rgba(249, 115, 22, ${0.34 * alpha})`
+          : ev.heroId === 'mumei'
+            ? `rgba(52, 211, 153, ${0.22 * alpha})`
+            : ev.tier === 3
+              ? `rgba(251, 146, 60, ${0.24 * alpha})`
+              : ev.tier === 2
+                ? `rgba(250, 204, 21, ${0.21 * alpha})`
+                : `rgba(226, 232, 240, ${0.18 * alpha})`;
+        const rimColor = ev.isSolarCleave
+          ? `rgba(254, 240, 138, ${0.98 * alpha})`
+          : ev.heroId === 'mumei'
+            ? `rgba(244, 114, 182, ${0.9 * alpha})`
+            : ev.tier === 3
+              ? `rgba(255, 237, 213, ${0.95 * alpha})`
+              : ev.tier === 2
+                ? `rgba(254, 240, 138, ${0.92 * alpha})`
+                : `rgba(248, 250, 252, ${0.9 * alpha})`;
 
         ctx.save();
         ctx.fillStyle = color;
@@ -1363,7 +1574,7 @@ export class GameRenderer {
 
         // Crisp outer crescent stroke for readable mobile swing feedback
         ctx.strokeStyle = rimColor;
-        ctx.lineWidth = (ev.tier === 3 ? 0.14 : ev.tier === 2 ? 0.1 : 0.08) * alpha;
+        ctx.lineWidth = (ev.isSolarCleave ? 0.18 : ev.tier === 3 ? 0.14 : ev.tier === 2 ? 0.1 : 0.08) * alpha;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.arc(ev.x, ev.y - 0.35, ev.reach * 0.96, ev.angle - halfRad, ev.angle + halfRad);
@@ -1383,6 +1594,76 @@ export class GameRenderer {
         ctx.beginPath();
         ctx.arc(ev.x, ev.y, ev.radius * (0.3 + 0.7 * progress), 0, Math.PI * 2);
         ctx.stroke();
+        ctx.restore();
+      } else if (ev.kind === 'CRUEL_SUN_RESULT') {
+        const progress = clamp(1 - ev.ttl / 1.4, 0, 1);
+        const alpha = clamp(1 - progress, 0, 1);
+        ctx.save();
+        if (ev.success) {
+          ctx.fillStyle = `rgba(251, 146, 60, ${0.42 * alpha})`;
+          ctx.beginPath();
+          ctx.arc(ev.x, ev.y, ev.radius * (0.45 + 0.55 * Math.min(1, progress * 2.2)), 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.strokeStyle = `rgba(254, 240, 138, ${0.95 * alpha})`;
+          ctx.lineWidth = 0.24 * alpha;
+          ctx.beginPath();
+          ctx.arc(ev.x, ev.y, ev.radius * (0.3 + 0.7 * Math.min(1, progress * 2.0)), 0, Math.PI * 2);
+          ctx.stroke();
+        } else {
+          // Comic soot puff cloud for nat1 / oops
+          ctx.fillStyle = `rgba(71, 85, 105, ${0.65 * alpha})`;
+          for (let k = 0; k < 6; k++) {
+            const ang = (k / 6) * Math.PI * 2;
+            const dist = 0.6 + progress * 1.4;
+            ctx.beginPath();
+            ctx.arc(
+              ev.x + Math.cos(ang) * dist,
+              ev.y + Math.sin(ang) * dist * 0.7,
+              0.45 + (k % 2) * 0.16,
+              0,
+              Math.PI * 2,
+            );
+            ctx.fill();
+          }
+        }
+        const tagBorder = ev.bracket === 'nat20' ? '#fef08a' : ev.success ? '#fb923c' : '#c084fc';
+        const tagText = ev.bracket === 'nat20' ? '#fef08a' : ev.success ? '#ffedd5' : '#f3e8ff';
+        this.drawWorldPillLabel(
+          ctx,
+          ev.x,
+          ev.y - 1.5 - progress * 0.8,
+          `D20: ${ev.roll} [${ev.bracket.toUpperCase()}]`,
+          tagBorder,
+          tagText,
+        );
+        ctx.restore();
+      } else if (ev.kind === 'INTERCEPT') {
+        const alpha = clamp(ev.ttl / 0.35, 0, 1);
+        ctx.save();
+        ctx.strokeStyle = `rgba(52, 211, 153, ${0.95 * alpha})`;
+        ctx.lineWidth = 0.18 * alpha;
+        ctx.beginPath();
+        ctx.moveTo(ev.fromX, ev.fromY - 0.35);
+        ctx.lineTo(ev.toX, ev.toY - 0.35);
+        ctx.stroke();
+        ctx.restore();
+      } else if (ev.kind === 'STATUS_POP') {
+        const progress = clamp(1 - ev.ttl / 0.55, 0, 1);
+        const alpha = clamp(1 - progress, 0, 1);
+        const border =
+          ev.tone === 'GOLD'
+            ? '#fbbf24'
+            : ev.tone === 'GREEN'
+              ? '#34d399'
+              : ev.tone === 'PURPLE'
+                ? '#c084fc'
+                : ev.tone === 'RED'
+                  ? '#f87171'
+                  : '#94a3b8';
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        this.drawWorldPillLabel(ctx, ev.x, ev.y - progress * 0.55, ev.label, border, '#f8fafc');
         ctx.restore();
       } else if (ev.kind === 'TRACER') {
         const alpha = clamp(ev.ttl / 0.14, 0, 1);
