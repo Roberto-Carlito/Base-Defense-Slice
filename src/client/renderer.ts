@@ -857,8 +857,6 @@ export class GameRenderer {
     ctx.ellipse(def.x, def.y + 0.08, r * 1.15, r * 0.65, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    const spriteW = 1.28;
-    const spriteH = 1.6;
     const swordPose = this.swordPhysics.getSwordPose(def.id);
     const bobY = def.downed ? 0 : swordPose ? swordPose.bobY : Math.sin(now * 0.005) * 0.03;
 
@@ -873,6 +871,10 @@ export class GameRenderer {
       const idx = Math.floor(now / 420) % spriteSet.idle.length;
       frame = spriteSet.idle[idx];
     }
+
+    const aspect = frame.height > 0 ? frame.width / frame.height : 0.725;
+    const spriteH = def.downed ? 1.12 : 1.62;
+    const spriteW = spriteH * aspect;
 
     // Draw Guardian Tales chibi knight sprite anchored at feet (def.x, def.y + 0.14)
     ctx.save();
@@ -993,8 +995,8 @@ export class GameRenderer {
       ctx.restore();
     }
 
-    const spriteW = 1.12;
-    const spriteH = 1.44;
+    const spriteH = 1.48;
+    const spriteW = spriteH * (frame.height > 0 ? frame.width / frame.height : 0.737);
     const shambleTilt = staggered ? -0.18 : Math.sin(now * 0.008 + z.y) * 0.06;
 
     ctx.save();
