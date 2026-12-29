@@ -124,12 +124,30 @@ export class SwordPhysicsSystem {
     rig.trail = [];
   }
 
+  public cancelSwing(actorId: string): void {
+    const rig = this.rigs.get(actorId);
+    if (!rig) return;
+    rig.swingTimer = 0;
+    rig.recoil = 0;
+    rig.recoilVel = 0;
+    rig.angularVelocity = 0;
+    rig.trail.length = 0;
+  }
+
   public step(defenders: DefenderState[], dt: number): void {
-    const stepDt = dt > 0.05 ? 0.05 : dt < 0 ? 0 : dt;
+    const stepDt = Number.isFinite(dt) ? (dt > 0.05 ? 0.05 : dt < 0 ? 0 : dt) : 0;
 
     for (const def of defenders) {
       const rig = this.getOrCreate(def.id, def.facingAngle, def.swordTier);
       rig.tier = def.swordTier;
+
+      // Dash cancels swing recovery visually as well so sword snaps into dash posture
+      if (def.dashTimer > 0 && rig.swingTimer > 0) {
+        rig.swingTimer = 0;
+        rig.recoil = 0;
+        rig.recoilVel = 0;
+        rig.trail.length = 0;
+      }
 
       const speed = Math.hypot(def.vx, def.vy);
       rig.bobPhase += stepDt * (speed > 0.4 ? 12.5 : 4.2);
@@ -151,13 +169,19 @@ export class SwordPhysicsSystem {
         rig.currentAngle = rig.swingStartAngle + (rig.swingEndAngle - rig.swingStartAngle) * eased;
         rig.angularVelocity = stepDt > 1e-5 ? (rig.currentAngle - prevAngle) / stepDt : 0;
 
-        // Sample blade tip position in local offset coords relative to hero
+        // Sample blade tip position reusing trail slot objects to minimize GC churn
         const tipDist = rig.tier === 3 ? 2.15 : rig.tier === 2 ? 1.75 : 1.35;
         const tipX = def.x + Math.cos(rig.currentAngle) * (tipDist - rig.recoil);
         const tipY = def.y - 0.42 + Math.sin(rig.currentAngle) * (tipDist - rig.recoil);
-        rig.trail.unshift({ x: tipX, y: tipY, alpha: 1.0 });
-        if (rig.trail.length > MAX_TRAIL_POINTS) {
-          rig.trail.length = MAX_TRAIL_POINTS;
+
+        if (rig.trail.length < MAX_TRAIL_POINTS) {
+          rig.trail.unshift({ x: tipX, y: tipY, alpha: 1.0 });
+        } else {
+          const recycled = rig.trail.pop()!;
+          recycled.x = tipX;
+          recycled.y = tipY;
+          recycled.alpha = 1.0;
+          rig.trail.unshift(recycled);
         }
       } else {
         // Spring-damper follow toward rest angle offset by swingSide + subtle movement tilt

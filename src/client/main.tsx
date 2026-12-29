@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   CAMERA_DEFAULT_ZOOM,
+  DASH_COOLDOWN,
   DEPLOYABLE_CONFIG,
   DIRECTOR_CAST_CONFIG,
   FIXED_DT,
@@ -18,13 +19,15 @@ import {
 } from '../shared/contracts.js';
 import {
   addDefender,
+  cloneMatchSnapshot,
   createMatch,
   enqueueCommand,
   setDirectorMode,
   stepMatch,
-  toMatchSnapshot,
+  validateBuildPlacement,
 } from '../sim/engine.js';
 import { InputController, type JoystickVisualState } from './input.js';
+import { isCompactViewport } from './layout.js';
 import { GameRenderer, type RenderOverlayState } from './renderer.js';
 
 interface SavedSession {
@@ -33,6 +36,16 @@ interface SavedSession {
   role: PlayerRole;
   name: string;
   adminKey?: string;
+}
+
+interface HudDigest {
+  phase: MatchSnapshot['phase'];
+  wave: number;
+  winner: MatchSnapshot['winner'];
+  downed: boolean;
+  deployableCount: number;
+  dashOnCd: boolean;
+  swingOnCd: boolean;
 }
 
 const SESSION_KEY = 'keep_defense_session_v1';
@@ -67,6 +80,10 @@ function getWsUrl(): string {
   return `${proto}//${window.location.host}/ws`;
 }
 
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
 function App(): React.ReactElement {
   const existing = loadSession();
 
@@ -89,11 +106,16 @@ function App(): React.ReactElement {
   const [zoom, setZoom] = useState(CAMERA_DEFAULT_ZOOM);
   const [selectedBuild, setSelectedBuild] = useState<DeployableKind | null>(null);
   const [selectedCast, setSelectedCast] = useState<DirectorCastKind | null>('SINGLE');
-  const [joystick, setJoystick] = useState<JoystickVisualState>({
-    active: false,
-    offsetX: 0,
-    offsetY: 0,
-  });
+  const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280,
+  );
+
+  // Direct DOM refs so joystick drags and button presses trigger ZERO React re-renders
+  const joyPadRef = useRef<HTMLDivElement | null>(null);
+  const joyKnobRef = useRef<HTMLDivElement | null>(null);
+  const swingBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dashBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Mutable refs for 60 fps canvas loop & WebSocket / local offline transports
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -105,6 +127,11 @@ function App(): React.ReactElement {
   const reconnectTimerRef = useRef<number | null>(null);
   const backoffRef = useRef(500);
   const sessionRef = useRef<SavedSession | null>(existing);
+  const snapshotRef = useRef<MatchSnapshot | null>(null);
+  const lastHudDigestRef = useRef<HudDigest | null>(null);
+  const prevWaveRef = useRef<number | null>(null);
+  const prevOwnedDeployablesRef = useRef(0);
+  const lastBuildKeepOpenRef = useRef(false);
   const overlayRef = useRef<RenderOverlayState>({
     localEntityId: null,
     localRole: role,
@@ -122,6 +149,31 @@ function App(): React.ReactElement {
   overlayRef.current.selectedBuild = selectedBuild;
   overlayRef.current.selectedCast = selectedCast;
 
+  const applyJoystickVisual = (joy: JoystickVisualState): void => {
+    const pad = joyPadRef.current;
+    const knob = joyKnobRef.current;
+    if (pad) {
+      pad.style.borderColor = joy.active ? 'rgba(56, 189, 248, 0.9)' : 'rgba(148, 163, 184, 0.38)';
+      pad.style.background = joy.active ? 'rgba(15, 23, 42, 0.52)' : 'rgba(15, 23, 42, 0.28)';
+    }
+    if (knob) {
+      knob.style.transform = `translate3d(${joy.offsetX}px, ${joy.offsetY}px, 0)`;
+      knob.style.background = joy.active ? 'rgba(56, 189, 248, 0.9)' : 'rgba(56, 189, 248, 0.45)';
+    }
+  };
+
+  const setButtonPressed = (el: HTMLButtonElement | null, pressed: boolean): void => {
+    if (!el) return;
+    el.style.transform = pressed ? 'scale(0.93)' : 'scale(1)';
+    el.style.filter = pressed ? 'brightness(1.22)' : 'none';
+  };
+
+  const clearBuildMode = (): void => {
+    overlayRef.current.selectedBuild = null;
+    overlayRef.current.pointerActive = false;
+    setSelectedBuild((prev) => (prev === null ? prev : null));
+  };
+
   const stopLocalLoop = (): void => {
     if (localLoopRef.current !== null) {
       window.clearInterval(localLoopRef.current);
@@ -130,10 +182,59 @@ function App(): React.ReactElement {
     localMatchRef.current = null;
   };
 
-  const pushLocalSnapshot = (match: MatchState): void => {
-    const snap = structuredClone(toMatchSnapshot(match));
-    setSnapshot(snap);
+  const computeDigest = (snap: MatchSnapshot): HudDigest => {
+    const localId = overlayRef.current.localEntityId;
+    const localDef = localId ? snap.defenders.find((d) => d.id === localId) : undefined;
+    return {
+      phase: snap.phase,
+      wave: snap.wave,
+      winner: snap.winner,
+      downed: Boolean(localDef?.downed),
+      deployableCount: snap.deployables.length,
+      dashOnCd: Boolean(localDef && localDef.dashCooldown > 0),
+      swingOnCd: Boolean(localDef && localDef.attackCooldown > 0),
+    };
+  };
+
+  const handleIncomingSnapshot = (snap: MatchSnapshot, forceHud: boolean): void => {
+    snapshotRef.current = snap;
     rendererRef.current?.pushSnapshot(snap);
+
+    // Multiplayer backstop: auto-exit placement if our owned deployable count increased
+    const localId = overlayRef.current.localEntityId;
+    if (localId && overlayRef.current.localRole === 'DEFENDER') {
+      let owned = 0;
+      for (let i = 0; i < snap.deployables.length; i++) {
+        if (snap.deployables[i].ownerId === localId) owned++;
+      }
+      if (owned > prevOwnedDeployablesRef.current && overlayRef.current.selectedBuild && !lastBuildKeepOpenRef.current) {
+        clearBuildMode();
+      }
+      prevOwnedDeployablesRef.current = owned;
+    }
+
+    const nextDigest = computeDigest(snap);
+    const prevDigest = lastHudDigestRef.current;
+    const importantChange =
+      !prevDigest ||
+      prevDigest.phase !== nextDigest.phase ||
+      prevDigest.wave !== nextDigest.wave ||
+      prevDigest.winner !== nextDigest.winner ||
+      prevDigest.downed !== nextDigest.downed ||
+      prevDigest.deployableCount !== nextDigest.deployableCount ||
+      (prevDigest.dashOnCd && !nextDigest.dashOnCd) ||
+      (prevDigest.swingOnCd && !nextDigest.swingOnCd);
+
+    // Throttle React HUD updates to ~10 Hz (every 2 simulation ticks) while keeping 20 Hz Canvas updates
+    if (forceHud || importantChange || snap.tick % 2 === 0) {
+      lastHudDigestRef.current = nextDigest;
+      setSnapshot(snap);
+    }
+  };
+
+  const pushLocalSnapshot = (match: MatchState, forceHud = false): void => {
+    const snap = cloneMatchSnapshot(match);
+    handleIncomingSnapshot(snap, forceHud);
   };
 
   const startOfflineMatch = (chosenRole: PlayerRole, playerName: string): void => {
@@ -147,6 +248,8 @@ function App(): React.ReactElement {
       wsRef.current = null;
     }
     stopLocalLoop();
+    inputRef.current?.resetAllInputs();
+    rendererRef.current?.resetTransientEffects();
     sessionRef.current = null;
     saveSession(null);
 
@@ -165,23 +268,29 @@ function App(): React.ReactElement {
     }
 
     localMatchRef.current = match;
+    overlayRef.current.localEntityId = localId;
+    overlayRef.current.localRole = chosenRole;
     overlayRef.current.isLocalMode = true;
+    lastHudDigestRef.current = null;
+    prevOwnedDeployablesRef.current = 0;
+    prevWaveRef.current = match.wave;
 
     setErrorMsg(null);
     setRoomCode('LOCAL');
     setEntityId(localId);
     setRole(chosenRole);
-    setSelectedBuild(null);
+    setExitConfirmOpen(false);
+    clearBuildMode();
     setInRoom(true);
     setConnStatus('CONNECTED');
-    pushLocalSnapshot(match);
+    pushLocalSnapshot(match, true);
 
-    // Push every 20 Hz tick in ROOM LOCAL for instant zero-drift responsiveness
+    // Step simulation at 20 Hz; renderer receives every tick while React HUD updates at ~10 Hz
     localLoopRef.current = window.setInterval(() => {
       const m = localMatchRef.current;
       if (!m) return;
       stepMatch(m, FIXED_DT);
-      pushLocalSnapshot(m);
+      pushLocalSnapshot(m, false);
     }, Math.round(FIXED_DT * 1000));
   };
 
@@ -197,6 +306,12 @@ function App(): React.ReactElement {
     }
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
+      if (msg.type === 'RESTART_MATCH') {
+        inputRef.current?.resetAllInputs();
+        clearBuildMode();
+        setExitConfirmOpen(false);
+        rendererRef.current?.resetTransientEffects();
+      }
       ws.send(JSON.stringify(msg));
     }
   };
@@ -259,17 +374,25 @@ function App(): React.ReactElement {
         };
         sessionRef.current = saved;
         saveSession(saved);
+        overlayRef.current.localEntityId = msg.entityId;
+        overlayRef.current.localRole = msg.role;
+        overlayRef.current.isLocalMode = false;
+        lastHudDigestRef.current = null;
+        prevWaveRef.current = msg.snapshot.wave;
+        prevOwnedDeployablesRef.current = msg.snapshot.deployables.filter(
+          (d) => d.ownerId === msg.entityId,
+        ).length;
 
         setRoomCode(msg.roomCode);
         setEntityId(msg.entityId);
         setRole(msg.role);
+        setExitConfirmOpen(false);
+        clearBuildMode();
         setInRoom(true);
         setConnStatus('CONNECTED');
-        setSnapshot(msg.snapshot);
-        rendererRef.current?.pushSnapshot(msg.snapshot);
+        handleIncomingSnapshot(msg.snapshot, true);
       } else if (msg.type === 'SNAPSHOT') {
-        setSnapshot(msg.snapshot);
-        rendererRef.current?.pushSnapshot(msg.snapshot);
+        handleIncomingSnapshot(msg.snapshot, true);
       } else if (msg.type === 'ERROR') {
         setErrorMsg(msg.message);
         if (msg.code === 'UNAUTHORIZED_DIRECTOR' || msg.code === 'DIRECTOR_TAKEN') {
@@ -302,6 +425,13 @@ function App(): React.ReactElement {
     };
   };
 
+  // Track viewport width for responsive portrait mobile vs desktop layout
+  useEffect(() => {
+    const onResize = (): void => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   // Auto-reconnect on mount if sessionStorage has a live session
   useEffect(() => {
     if (existing) {
@@ -332,15 +462,19 @@ function App(): React.ReactElement {
 
     const renderer = new GameRenderer(canvasRef.current, () => overlayRef.current);
     rendererRef.current = renderer;
-    if (snapshot) {
-      renderer.pushSnapshot(snapshot);
+    if (snapshotRef.current) {
+      renderer.pushSnapshot(snapshotRef.current);
     }
     renderer.start();
 
     const input = new InputController(canvasRef.current, renderer, {
       getRole: () => overlayRef.current.localRole,
       getSelectedBuild: () => overlayRef.current.selectedBuild,
-      setSelectedBuild: (kind) => setSelectedBuild(kind),
+      setSelectedBuild: (kind) => {
+        overlayRef.current.selectedBuild = kind;
+        if (!kind) overlayRef.current.pointerActive = false;
+        setSelectedBuild(kind);
+      },
       getSelectedCast: () => overlayRef.current.selectedCast,
       setSelectedCast: (cast) => setSelectedCast(cast),
       onMove: (moveX, moveY) => {
@@ -363,10 +497,21 @@ function App(): React.ReactElement {
         if (!actorId) return;
         sendCmd({ type: 'DEF_SWING', actorId, aimAngle, manualAim });
       },
-      onBuild: (kind, tileX, tileY) => {
+      onBuild: (kind, tileX, tileY, keepPlacementOpen) => {
         const actorId = overlayRef.current.localEntityId;
         if (!actorId) return;
+        lastBuildKeepOpenRef.current = keepPlacementOpen;
+
+        const stateLike = (localMatchRef.current ?? snapshotRef.current) as MatchState | null;
+        const def = stateLike?.defenders.find((d) => d.id === actorId);
+        const check = stateLike && def ? validateBuildPlacement(stateLike, def, kind, tileX, tileY) : { ok: false };
+
         sendCmd({ type: 'BUILD', actorId, kind, tileX, tileY });
+
+        // Auto-exit placement after placing 1 structure unless desktop Shift is held
+        if (check.ok && !keepPlacementOpen) {
+          clearBuildMode();
+        }
       },
       onDirectorCast: (cast, x, y) => {
         const actorId = overlayRef.current.localEntityId;
@@ -379,12 +524,13 @@ function App(): React.ReactElement {
         overlayRef.current.pointerWorldY = wy;
         overlayRef.current.pointerActive = active;
       },
-      onJoystickChange: (joy) => setJoystick(joy),
+      onJoystickChange: applyJoystickVisual,
     });
     inputRef.current = input;
     input.attach();
 
     return () => {
+      input.resetAllInputs();
       input.detach();
       inputRef.current = null;
       renderer.stop();
@@ -407,6 +553,14 @@ function App(): React.ReactElement {
 
   const handleLeaveRoom = (): void => {
     stopLocalLoop();
+    inputRef.current?.resetAllInputs();
+    clearBuildMode();
+    setExitConfirmOpen(false);
+    rendererRef.current?.resetTransientEffects();
+    snapshotRef.current = null;
+    lastHudDigestRef.current = null;
+    prevWaveRef.current = null;
+    prevOwnedDeployablesRef.current = 0;
     sessionRef.current = null;
     saveSession(null);
     if (reconnectTimerRef.current !== null) {
@@ -421,7 +575,6 @@ function App(): React.ReactElement {
     setInRoom(false);
     setSnapshot(null);
     setEntityId(null);
-    setSelectedBuild(null);
     setConnStatus('DISCONNECTED');
   };
 
@@ -429,6 +582,16 @@ function App(): React.ReactElement {
     snapshot && entityId && role === 'DEFENDER'
       ? snapshot.defenders.find((d) => d.id === entityId) ?? null
       : null;
+
+  // Force-cancel sticky build placement on downed, match end, confirm modal open, or wave change
+  useEffect(() => {
+    if (!snapshot) return;
+    const waveChanged = prevWaveRef.current !== null && prevWaveRef.current !== snapshot.wave;
+    prevWaveRef.current = snapshot.wave;
+    if (localDefender?.downed || snapshot.phase === 'ENDED' || exitConfirmOpen || waveChanged) {
+      clearBuildMode();
+    }
+  }, [localDefender?.downed, snapshot?.phase, snapshot?.wave, exitConfirmOpen]);
 
   const triggerManualSwing = (): void => {
     const actorId = overlayRef.current.localEntityId;
@@ -601,119 +764,196 @@ function App(): React.ReactElement {
     );
   }
 
+  const isCompact = isCompactViewport(viewportWidth);
+  const isNarrowTop = viewportWidth < 920;
   const keepHpPct = snapshot ? Math.round((snapshot.keep.hp / Math.max(1, snapshot.keep.maxHp)) * 100) : 100;
   const dreadPct = snapshot ? Math.round((snapshot.director.dread / snapshot.director.maxDread) * 100) : 0;
 
-  return (
-    <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
-      <canvas ref={canvasRef} style={{ display: 'block', width: '100%', height: '100%' }} />
+  const swingMaxCd = localDefender ? 1 / SWORD_TIERS[localDefender.swordTier].attacksPerSecond : 1 / 2.4;
+  const swingCdFrac = localDefender ? clamp01(localDefender.attackCooldown / Math.max(0.05, swingMaxCd)) : 0;
+  const dashCdFrac = localDefender ? clamp01(localDefender.dashCooldown / DASH_COOLDOWN) : 0;
+  const dashOnCd = Boolean(localDefender && localDefender.dashCooldown > 0);
+  const shortSwordName = localDefender
+    ? SWORD_TIERS[localDefender.swordTier].name.replace(' Sword', '').replace('sword', '')
+    : 'Short';
 
-      {/* TOP HUD BAR */}
+  const renderRoomPill = (
+    <div style={{ ...hudPillStyle, pointerEvents: 'auto', padding: isNarrowTop ? '4px 8px' : '6px 10px', gap: isNarrowTop ? 5 : 8, fontSize: isNarrowTop ? 11 : 12 }}>
+      <span style={{ fontWeight: 800, color: '#38bdf8' }}>ROOM {roomCode}</span>
+      <span style={{ opacity: 0.4 }}>|</span>
+      <span style={{ fontWeight: 700 }}>
+        W{snapshot?.wave ?? 1}/{TOTAL_WAVES}
+      </span>
+      <span
+        style={{
+          padding: '2px 6px',
+          borderRadius: 4,
+          fontSize: 10,
+          fontWeight: 800,
+          background: snapshot?.phase === 'SIEGE' ? '#dc2626' : '#0284c7',
+        }}
+      >
+        {snapshot?.phase ?? 'PREP'}
+      </span>
+      <span style={{ fontFamily: 'monospace', fontSize: isNarrowTop ? 12 : 14, fontWeight: 800 }}>
+        {formatTimer(snapshot?.phaseTimer ?? 0)}
+      </span>
+      {connStatus !== 'CONNECTED' && (
+        <span style={{ color: '#fbbf24', fontSize: 10, fontWeight: 700 }}>{connStatus}...</span>
+      )}
+    </div>
+  );
+
+  const renderZoomExitPill = (
+    <div style={{ ...hudPillStyle, pointerEvents: 'auto', padding: isNarrowTop ? '4px 8px' : '6px 10px', gap: 6 }}>
+      <span style={{ fontSize: 11, color: '#94a3b8', fontFamily: 'monospace' }}>{zoom.toFixed(2)}x</span>
+      <button
+        type="button"
+        onClick={() => setExitConfirmOpen(true)}
+        style={{
+          background: '#334155',
+          color: '#f8fafc',
+          border: '1px solid #475569',
+          borderRadius: 5,
+          padding: '3px 8px',
+          fontSize: 10.5,
+          fontWeight: 800,
+          cursor: 'pointer',
+        }}
+      >
+        EXIT
+      </button>
+    </div>
+  );
+
+  const renderKeepBar = (
+    <div style={{ ...hudPillStyle, flex: isNarrowTop ? 1 : undefined, minWidth: 0, padding: isNarrowTop ? '4px 8px' : '6px 10px', gap: 6 }}>
+      <span style={{ fontSize: 10, fontWeight: 800, color: '#93c5fd', flexShrink: 0 }}>KEEP</span>
+      <div style={{ ...barTrackStyle, flex: isNarrowTop ? 1 : undefined, width: isNarrowTop ? undefined : 82 }}>
+        <div
+          style={{
+            width: `${keepHpPct}%`,
+            height: '100%',
+            background: keepHpPct <= 30 ? '#ef4444' : '#38bdf8',
+          }}
+        />
+      </div>
+      <span style={{ fontFamily: 'monospace', fontSize: 10, flexShrink: 0 }}>
+        {Math.ceil(snapshot?.keep.hp ?? 0)}/{snapshot?.keep.maxHp ?? 1000}
+      </span>
+    </div>
+  );
+
+  const renderDreadBar = (
+    <div style={{ ...hudPillStyle, flex: isNarrowTop ? 1 : undefined, minWidth: 0, padding: isNarrowTop ? '4px 8px' : '6px 10px', gap: 6 }}>
+      <span style={{ fontSize: 10, fontWeight: 800, color: '#d8b4fe', flexShrink: 0 }}>
+        DREAD ({snapshot?.director.mode ?? 'AI'})
+      </span>
+      <div style={{ ...barTrackStyle, flex: isNarrowTop ? 1 : undefined, width: isNarrowTop ? undefined : 82 }}>
+        <div style={{ width: `${dreadPct}%`, height: '100%', background: '#a855f7' }} />
+      </div>
+      <span style={{ fontFamily: 'monospace', fontSize: 10, flexShrink: 0 }}>
+        {Math.floor(snapshot?.director.dread ?? 0)}/{snapshot?.director.maxDread ?? 400}
+      </span>
+    </div>
+  );
+
+  const renderPlacementBanner = selectedBuild ? (
+    <div
+      data-hud-zone="true"
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 8,
+        background: 'rgba(15, 23, 42, 0.94)',
+        border: '1px solid #38bdf8',
+        padding: '5px 8px 5px 10px',
+        borderRadius: 8,
+        fontSize: 11,
+        fontWeight: 700,
+        whiteSpace: 'nowrap',
+      }}
+    >
+      <span>Tap map to place {selectedBuild}</span>
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          clearBuildMode();
+        }}
+        style={{
+          background: '#ef4444',
+          color: '#ffffff',
+          border: 'none',
+          borderRadius: 5,
+          padding: '4px 8px',
+          fontSize: 10,
+          fontWeight: 800,
+          cursor: 'pointer',
+          touchAction: 'none',
+        }}
+      >
+        CANCEL
+      </button>
+    </div>
+  ) : null;
+
+  return (
+    <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', touchAction: 'none' }}>
+      <canvas ref={canvasRef} style={{ display: 'block', width: '100%', height: '100%', touchAction: 'none' }} />
+
+      {/* TOP HUD BAR (1-row on >=920px desktop, clean 2-row header on narrow/portrait mobile) */}
       <div
         data-hud-zone="true"
         style={{
           position: 'absolute',
-          top: 10,
-          left: 10,
-          right: 10,
+          top: 8,
+          left: 8,
+          right: 8,
           display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
+          flexDirection: isNarrowTop ? 'column' : 'row',
+          alignItems: isNarrowTop ? 'stretch' : 'center',
           justifyContent: 'space-between',
-          gap: 8,
+          gap: 6,
           pointerEvents: 'none',
         }}
       >
-        {/* Left: Room & Wave/Timer */}
-        <div style={{ ...hudPillStyle, pointerEvents: 'auto' }}>
-          <span style={{ fontWeight: 800, color: '#38bdf8' }}>ROOM {roomCode}</span>
-          <span style={{ opacity: 0.4 }}>|</span>
-          <span style={{ fontWeight: 700 }}>
-            W{snapshot?.wave ?? 1}/{TOTAL_WAVES}
-          </span>
-          <span
-            style={{
-              padding: '2px 7px',
-              borderRadius: 4,
-              fontSize: 11,
-              fontWeight: 800,
-              background: snapshot?.phase === 'SIEGE' ? '#dc2626' : '#0284c7',
-            }}
-          >
-            {snapshot?.phase ?? 'PREP'}
-          </span>
-          <span style={{ fontFamily: 'monospace', fontSize: 14, fontWeight: 800 }}>
-            {formatTimer(snapshot?.phaseTimer ?? 0)}
-          </span>
-          {connStatus !== 'CONNECTED' && (
-            <span style={{ color: '#fbbf24', fontSize: 11, fontWeight: 700 }}>{connStatus}...</span>
-          )}
-        </div>
-
-        {/* Center: Keep HP + Director Dread Bars */}
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <div style={hudPillStyle}>
-            <span style={{ fontSize: 11, fontWeight: 700, color: '#93c5fd' }}>KEEP</span>
-            <div style={barTrackStyle}>
-              <div
-                style={{
-                  width: `${keepHpPct}%`,
-                  height: '100%',
-                  background: keepHpPct <= 30 ? '#ef4444' : '#38bdf8',
-                }}
-              />
+        {isNarrowTop ? (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              {renderRoomPill}
+              {renderZoomExitPill}
             </div>
-            <span style={{ fontFamily: 'monospace', fontSize: 11 }}>
-              {Math.ceil(snapshot?.keep.hp ?? 0)}/{snapshot?.keep.maxHp ?? 1000}
-            </span>
-          </div>
-
-          <div style={hudPillStyle}>
-            <span style={{ fontSize: 11, fontWeight: 700, color: '#d8b4fe' }}>
-              DREAD ({snapshot?.director.mode ?? 'AI'})
-            </span>
-            <div style={barTrackStyle}>
-              <div style={{ width: `${dreadPct}%`, height: '100%', background: '#a855f7' }} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {renderKeepBar}
+              {renderDreadBar}
             </div>
-            <span style={{ fontFamily: 'monospace', fontSize: 11 }}>
-              {Math.floor(snapshot?.director.dread ?? 0)}/{snapshot?.director.maxDread ?? 400}
-            </span>
-          </div>
-        </div>
-
-        {/* Right: Zoom & Leave */}
-        <div style={{ ...hudPillStyle, pointerEvents: 'auto' }}>
-          <span style={{ fontSize: 11, color: '#94a3b8' }}>{zoom.toFixed(2)}x</span>
-          <button
-            type="button"
-            onClick={handleLeaveRoom}
-            style={{
-              background: '#334155',
-              color: '#f8fafc',
-              border: 'none',
-              borderRadius: 5,
-              padding: '3px 8px',
-              fontSize: 11,
-              fontWeight: 700,
-              cursor: 'pointer',
-            }}
-          >
-            EXIT
-          </button>
-        </div>
+          </>
+        ) : (
+          <>
+            {renderRoomPill}
+            <div style={{ display: 'flex', gap: 8 }}>
+              {renderKeepBar}
+              {renderDreadBar}
+            </div>
+            {renderZoomExitPill}
+          </>
+        )}
       </div>
 
-      {/* DOWNED STATUS BANNER (positioned top-center so it never collides with anchored joystick) */}
+      {/* DOWNED STATUS BANNER (positioned cleanly below header) */}
       {localDefender?.downed && (
         <div
           data-hud-zone="true"
           style={{
             position: 'absolute',
-            top: 56,
+            top: isNarrowTop ? 80 : 54,
             left: '50%',
             transform: 'translateX(-50%)',
-            background: 'rgba(220, 38, 38, 0.92)',
-            padding: '6px 14px',
+            background: 'rgba(220, 38, 38, 0.94)',
+            border: '1px solid #fca5a5',
+            padding: '5px 14px',
             borderRadius: 8,
             fontSize: 12,
             fontWeight: 800,
@@ -728,10 +968,27 @@ function App(): React.ReactElement {
         </div>
       )}
 
-      {/* ANCHORED BOTTOM-LEFT VIRTUAL JOYSTICK (cleanly above HP / SCRAP / COMBO HUD) */}
+      {/* COMPACT MOBILE PLACEMENT BANNER (centered safely above controls band) */}
+      {isCompact && role === 'DEFENDER' && localDefender && renderPlacementBanner && (
+        <div
+          style={{
+            position: 'absolute',
+            bottom: 168,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 5,
+          }}
+        >
+          {renderPlacementBanner}
+        </div>
+      )}
+
+      {/* ANCHORED BOTTOM-LEFT VIRTUAL JOYSTICK (direct DOM ref updates = zero React re-renders) */}
       {role === 'DEFENDER' && localDefender && (
         <div
+          ref={joyPadRef}
           data-hud-zone="true"
+          data-control-dock="true"
           onPointerDown={(e) => {
             e.stopPropagation();
             e.preventDefault();
@@ -755,15 +1012,18 @@ function App(): React.ReactElement {
             e.stopPropagation();
             inputRef.current?.endJoystick(e.pointerId);
           }}
+          onLostPointerCapture={(e) => {
+            inputRef.current?.lostJoystickCapture(e.pointerId);
+          }}
           style={{
             position: 'absolute',
-            bottom: 98,
-            left: 18,
-            width: 124,
-            height: 124,
+            bottom: isCompact ? 48 : 94,
+            left: isCompact ? 8 : 16,
+            width: isCompact ? 112 : 120,
+            height: isCompact ? 112 : 120,
             borderRadius: '50%',
-            border: `2px solid ${joystick.active ? 'rgba(56, 189, 248, 0.85)' : 'rgba(148, 163, 184, 0.35)'}`,
-            background: joystick.active ? 'rgba(15, 23, 42, 0.48)' : 'rgba(15, 23, 42, 0.28)',
+            border: '2px solid rgba(148, 163, 184, 0.38)',
+            background: 'rgba(15, 23, 42, 0.28)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
@@ -784,28 +1044,91 @@ function App(): React.ReactElement {
           />
           {/* Thumbstick knob */}
           <div
+            ref={joyKnobRef}
             style={{
               position: 'absolute',
-              width: 48,
-              height: 48,
+              width: isCompact ? 44 : 48,
+              height: isCompact ? 44 : 48,
               borderRadius: '50%',
-              transform: `translate(${joystick.offsetX}px, ${joystick.offsetY}px)`,
-              background: joystick.active ? 'rgba(56, 189, 248, 0.85)' : 'rgba(56, 189, 248, 0.45)',
+              transform: 'translate3d(0px, 0px, 0)',
+              background: 'rgba(56, 189, 248, 0.45)',
               border: '2px solid #e0f2fe',
               pointerEvents: 'none',
+              willChange: 'transform',
             }}
           />
         </div>
       )}
 
-      {/* BOTTOM-LEFT: DEFENDER STATUS HUD (HP, SCRAP, COMBO, T1-T3 Sword) */}
-      {localDefender && (
+      {/* DEFENDER STATUS HUD (full-width single bar on compact portrait, bottom-left pills on desktop) */}
+      {localDefender && isCompact && (
+        <div
+          data-hud-zone="true"
+          style={{
+            position: 'absolute',
+            bottom: 8,
+            left: 8,
+            right: 8,
+            height: 34,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 6,
+            padding: '0 8px',
+            borderRadius: 8,
+            background: 'rgba(15, 23, 42, 0.9)',
+            border: '1px solid rgba(148, 163, 184, 0.28)',
+            fontSize: 10,
+            pointerEvents: 'none',
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+            <span style={{ fontWeight: 800, color: '#86efac' }}>HP</span>
+            <div style={{ ...barTrackStyle, width: 42, height: 8 }}>
+              <div
+                style={{
+                  width: `${Math.round((localDefender.hp / localDefender.maxHp) * 100)}%`,
+                  height: '100%',
+                  background: localDefender.hp <= 30 ? '#ef4444' : localDefender.hp <= 50 ? '#f59e0b' : '#22c55e',
+                }}
+              />
+            </div>
+            <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>
+              {Math.ceil(localDefender.hp)}/{localDefender.maxHp}
+            </span>
+          </div>
+          <span style={{ opacity: 0.35 }}>|</span>
+          <span style={{ color: '#fbbf24', fontWeight: 800 }}>SCRAP {localDefender.scrap}</span>
+          <span style={{ opacity: 0.35 }}>|</span>
+          <span style={{ color: '#f8fafc', fontWeight: 800 }}>COMBO {localDefender.combo}</span>
+          <span
+            style={{
+              padding: '2px 5px',
+              borderRadius: 4,
+              fontSize: 9.5,
+              fontWeight: 800,
+              background:
+                localDefender.swordTier === 3
+                  ? '#ea580c'
+                  : localDefender.swordTier === 2
+                    ? '#ca8a04'
+                    : '#475569',
+            }}
+          >
+            T{localDefender.swordTier} {shortSwordName}
+          </span>
+        </div>
+      )}
+
+      {localDefender && !isCompact && (
         <div
           data-hud-zone="true"
           style={{
             position: 'absolute',
             bottom: 14,
-            left: 14,
+            left: 16,
             display: 'flex',
             flexDirection: 'column',
             gap: 6,
@@ -819,7 +1142,7 @@ function App(): React.ReactElement {
                 style={{
                   width: `${Math.round((localDefender.hp / localDefender.maxHp) * 100)}%`,
                   height: '100%',
-                  background: localDefender.hp <= 30 ? '#ef4444' : '#22c55e',
+                  background: localDefender.hp <= 30 ? '#ef4444' : localDefender.hp <= 50 ? '#f59e0b' : '#22c55e',
                 }}
               />
             </div>
@@ -852,95 +1175,141 @@ function App(): React.ReactElement {
         </div>
       )}
 
-      {/* BOTTOM-RIGHT: ACTION BUTTONS (DEFENDER OR DIRECTOR) */}
+      {/* BOTTOM-RIGHT: DEFENDER ACTION & BUILD DOCK */}
       {role === 'DEFENDER' && localDefender && (
         <div
           data-hud-zone="true"
+          data-control-dock="true"
           style={{
             position: 'absolute',
-            bottom: 14,
-            right: 14,
+            bottom: isCompact ? 48 : 14,
+            right: isCompact ? 8 : 16,
+            width: isCompact ? 212 : undefined,
             display: 'flex',
             flexDirection: 'column',
-            alignItems: 'flex-end',
-            gap: 8,
+            alignItems: isCompact ? 'stretch' : 'flex-end',
+            gap: isCompact ? 6 : 8,
             touchAction: 'none',
           }}
         >
-          {selectedBuild && (
-            <div
-              data-hud-zone="true"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 8,
-                background: 'rgba(15, 23, 42, 0.92)',
-                border: '1px solid #38bdf8',
-                padding: '5px 8px 5px 10px',
-                borderRadius: 8,
-                fontSize: 11,
-                fontWeight: 700,
-              }}
-            >
-              <span>Tap map to place {selectedBuild}</span>
-              <button
-                type="button"
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  e.preventDefault();
-                  setSelectedBuild(null);
-                }}
-                style={{
-                  background: '#ef4444',
-                  color: '#ffffff',
-                  border: 'none',
-                  borderRadius: 5,
-                  padding: '4px 8px',
-                  fontSize: 10,
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  touchAction: 'none',
-                }}
-              >
-                CANCEL
-              </button>
-            </div>
-          )}
+          {!isCompact && renderPlacementBanner}
 
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: isCompact ? 6 : 8 }}>
             <button
+              ref={swingBtnRef}
               type="button"
+              disabled={localDefender.downed}
               onPointerDown={(e) => {
                 e.stopPropagation();
                 e.preventDefault();
-                triggerManualSwing();
-              }}
-              style={{ ...actionBtnStyle, background: '#334155', borderColor: '#94a3b8' }}
-            >
-              SWING
-            </button>
-            <button
-              type="button"
-              disabled={localDefender.dashCooldown > 0 || localDefender.downed}
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                if (localDefender.dashCooldown <= 0 && !localDefender.downed) {
-                  triggerDash();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // ignore
                 }
+                setButtonPressed(swingBtnRef.current, true);
+                if (!localDefender.downed) {
+                  triggerManualSwing();
+                }
+              }}
+              onPointerUp={(e) => {
+                e.stopPropagation();
+                setButtonPressed(swingBtnRef.current, false);
+              }}
+              onPointerCancel={(e) => {
+                e.stopPropagation();
+                setButtonPressed(swingBtnRef.current, false);
+              }}
+              onLostPointerCapture={() => {
+                setButtonPressed(swingBtnRef.current, false);
               }}
               style={{
                 ...actionBtnStyle,
-                background: localDefender.dashCooldown > 0 ? '#1e293b' : '#0284c7',
-                borderColor: '#38bdf8',
-                opacity: localDefender.dashCooldown > 0 ? 0.6 : 1,
+                flex: isCompact ? 1 : undefined,
+                minWidth: isCompact ? 0 : 84,
+                background: '#334155',
+                borderColor: swingCdFrac > 0 ? '#64748b' : '#cbd5e1',
+                opacity: localDefender.downed ? 0.5 : 1,
               }}
             >
-              {localDefender.dashCooldown > 0 ? `DASH ${localDefender.dashCooldown.toFixed(1)}s` : 'DASH'}
+              {/* Bottom-to-top cooldown sweep */}
+              {swingCdFrac > 0 && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: `${Math.round(swingCdFrac * 100)}%`,
+                    background: 'rgba(248, 250, 252, 0.24)',
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
+              <span style={{ position: 'relative', zIndex: 1 }}>
+                {swingCdFrac > 0 ? `SWING ${localDefender.attackCooldown.toFixed(1)}` : 'SWING'}
+              </span>
+            </button>
+
+            <button
+              ref={dashBtnRef}
+              type="button"
+              disabled={localDefender.downed}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
+                setButtonPressed(dashBtnRef.current, true);
+                if (!localDefender.downed) {
+                  // Always send DEF_DASH even near end of cooldown so 140ms buffer fires cleanly
+                  triggerDash();
+                }
+              }}
+              onPointerUp={(e) => {
+                e.stopPropagation();
+                setButtonPressed(dashBtnRef.current, false);
+              }}
+              onPointerCancel={(e) => {
+                e.stopPropagation();
+                setButtonPressed(dashBtnRef.current, false);
+              }}
+              onLostPointerCapture={() => {
+                setButtonPressed(dashBtnRef.current, false);
+              }}
+              style={{
+                ...actionBtnStyle,
+                flex: isCompact ? 1 : undefined,
+                minWidth: isCompact ? 0 : 88,
+                background: dashOnCd ? '#1e293b' : '#0284c7',
+                borderColor: dashOnCd ? '#0ea5e9' : '#7dd3fc',
+                opacity: localDefender.downed ? 0.5 : dashOnCd ? 0.85 : 1,
+              }}
+            >
+              {/* Bottom-to-top cooldown sweep */}
+              {dashCdFrac > 0 && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: `${Math.round(dashCdFrac * 100)}%`,
+                    background: 'rgba(56, 189, 248, 0.28)',
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
+              <span style={{ position: 'relative', zIndex: 1 }}>
+                {dashOnCd ? `DASH ${localDefender.dashCooldown.toFixed(1)}s` : 'DASH'}
+              </span>
             </button>
           </div>
 
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: isCompact ? 4 : 6 }}>
             {(['BARRICADE', 'BARREL', 'TURRET'] as DeployableKind[]).map((kind, idx) => {
               const cost = DEPLOYABLE_CONFIG[kind].cost;
               const active = selectedBuild === kind;
@@ -952,18 +1321,28 @@ function App(): React.ReactElement {
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     e.preventDefault();
-                    setSelectedBuild(active ? null : kind);
+                    if (active) {
+                      clearBuildMode();
+                    } else {
+                      overlayRef.current.selectedBuild = kind;
+                      setSelectedBuild(kind);
+                    }
                   }}
                   style={{
                     ...buildBtnStyle,
+                    flex: isCompact ? 1 : undefined,
+                    minWidth: isCompact ? 0 : 76,
+                    padding: isCompact ? '6px 2px' : '7px 8px',
                     background: active ? '#0f766e' : '#1e293b',
                     borderColor: active ? '#2dd4bf' : canAfford ? '#475569' : '#7f1d1d',
                     opacity: canAfford ? 1 : 0.55,
                   }}
                 >
-                  <div style={{ fontSize: 10, opacity: 0.7 }}>[{idx + 1}]</div>
-                  <div style={{ fontWeight: 800, fontSize: 11 }}>{kind}</div>
-                  <div style={{ fontSize: 10, color: '#fbbf24' }}>{cost} Scrap</div>
+                  <div style={{ fontSize: 9, opacity: 0.7 }}>[{idx + 1}]</div>
+                  <div style={{ fontWeight: 800, fontSize: isCompact ? 9 : 11, letterSpacing: isCompact ? -0.2 : 0 }}>
+                    {kind}
+                  </div>
+                  <div style={{ fontSize: isCompact ? 9 : 10, color: '#fbbf24' }}>{cost} Scrap</div>
                 </button>
               );
             })}
@@ -971,17 +1350,20 @@ function App(): React.ReactElement {
         </div>
       )}
 
+      {/* DIRECTOR DOCK */}
       {role === 'DIRECTOR' && snapshot && (
         <div
           data-hud-zone="true"
+          data-control-dock="true"
           style={{
             position: 'absolute',
-            bottom: 14,
-            right: 14,
+            bottom: isCompact ? 8 : 14,
+            left: isCompact ? 8 : undefined,
+            right: isCompact ? 8 : 16,
             display: 'flex',
             flexDirection: 'column',
-            alignItems: 'flex-end',
-            gap: 8,
+            alignItems: isCompact ? 'stretch' : 'flex-end',
+            gap: 6,
             touchAction: 'none',
           }}
         >
@@ -991,15 +1373,16 @@ function App(): React.ReactElement {
               border: '1px solid #a855f7',
               padding: '4px 10px',
               borderRadius: 6,
-              fontSize: 11,
+              fontSize: 10.5,
               fontWeight: 700,
+              textAlign: isCompact ? 'center' : 'left',
             }}
           >
             {snapshot.phase === 'SIEGE'
-              ? 'Click/Tap outside dashed Keep ring to cast · WASD pans camera'
+              ? 'Tap outside dashed Keep ring to cast · WASD pans'
               : 'Director locked during PREP'}
           </div>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: isCompact ? 4 : 6 }}>
             {(['SINGLE', 'PACK_5', 'HORDE_12', 'FRENZY'] as DirectorCastKind[]).map((cast, idx) => {
               const cost = DIRECTOR_CAST_CONFIG[cast].cost;
               const active = selectedCast === cast;
@@ -1016,14 +1399,17 @@ function App(): React.ReactElement {
                   }}
                   style={{
                     ...buildBtnStyle,
+                    flex: isCompact ? 1 : undefined,
+                    minWidth: isCompact ? 0 : 76,
+                    padding: isCompact ? '6px 2px' : '7px 8px',
                     background: active ? '#7e22ce' : '#1e293b',
                     borderColor: active ? '#d8b4fe' : '#475569',
                     opacity: canAfford ? 1 : 0.55,
                   }}
                 >
-                  <div style={{ fontSize: 10, opacity: 0.7 }}>[{idx + 1}]</div>
-                  <div style={{ fontWeight: 800, fontSize: 11 }}>{cast}</div>
-                  <div style={{ fontSize: 10, color: '#d8b4fe' }}>
+                  <div style={{ fontSize: 9, opacity: 0.7 }}>[{idx + 1}]</div>
+                  <div style={{ fontWeight: 800, fontSize: isCompact ? 9 : 11 }}>{cast}</div>
+                  <div style={{ fontSize: isCompact ? 9 : 10, color: '#d8b4fe' }}>
                     {onCd ? `${snapshot.director.frenzyCooldown.toFixed(1)}s` : `${cost} Dread`}
                   </div>
                 </button>
@@ -1033,9 +1419,81 @@ function App(): React.ReactElement {
         </div>
       )}
 
+      {/* EXIT CONFIRMATION MODAL */}
+      {exitConfirmOpen && snapshot?.phase !== 'ENDED' && (
+        <div
+          data-hud-zone="true"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.72)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+            zIndex: 20,
+          }}
+        >
+          <div
+            style={{
+              background: '#1e293b',
+              border: '1px solid #475569',
+              borderRadius: 12,
+              padding: 22,
+              maxWidth: 320,
+              width: '100%',
+              textAlign: 'center',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+            }}
+          >
+            <div style={{ fontSize: 18, fontWeight: 800 }}>Leave Match?</div>
+            <div style={{ fontSize: 12, color: '#94a3b8' }}>
+              Your current wave progress in ROOM {roomCode} will be lost.
+            </div>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
+              <button
+                type="button"
+                onClick={() => setExitConfirmOpen(false)}
+                style={{
+                  flex: 1,
+                  padding: '10px 14px',
+                  borderRadius: 8,
+                  border: '1px solid #475569',
+                  background: '#334155',
+                  color: '#f8fafc',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                CANCEL
+              </button>
+              <button
+                type="button"
+                onClick={handleLeaveRoom}
+                style={{
+                  flex: 1,
+                  padding: '10px 14px',
+                  borderRadius: 8,
+                  border: 'none',
+                  background: '#ef4444',
+                  color: '#ffffff',
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                }}
+              >
+                LEAVE
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* END OF MATCH OVERLAY */}
       {snapshot?.phase === 'ENDED' && (
         <div
+          data-hud-zone="true"
           style={{
             position: 'absolute',
             inset: 0,
@@ -1044,6 +1502,7 @@ function App(): React.ReactElement {
             alignItems: 'center',
             justifyContent: 'center',
             padding: 16,
+            zIndex: 25,
           }}
         >
           <div
@@ -1139,9 +1598,10 @@ const hudPillStyle: React.CSSProperties = {
   gap: 8,
   padding: '6px 10px',
   borderRadius: 8,
-  background: 'rgba(15, 23, 42, 0.86)',
-  border: '1px solid rgba(148, 163, 184, 0.25)',
+  background: 'rgba(15, 23, 42, 0.88)',
+  border: '1px solid rgba(148, 163, 184, 0.28)',
   fontSize: 12,
+  whiteSpace: 'nowrap',
 };
 
 const barTrackStyle: React.CSSProperties = {
@@ -1154,9 +1614,11 @@ const barTrackStyle: React.CSSProperties = {
 };
 
 const actionBtnStyle: React.CSSProperties = {
-  minWidth: 74,
+  position: 'relative',
+  overflow: 'hidden',
+  minWidth: 84,
   height: 44,
-  padding: '0 14px',
+  padding: '0 10px',
   borderRadius: 10,
   border: '2px solid #38bdf8',
   color: '#f8fafc',
@@ -1164,6 +1626,7 @@ const actionBtnStyle: React.CSSProperties = {
   fontSize: 12,
   cursor: 'pointer',
   touchAction: 'none',
+  transition: 'transform 60ms ease',
 };
 
 const buildBtnStyle: React.CSSProperties = {
@@ -1175,6 +1638,7 @@ const buildBtnStyle: React.CSSProperties = {
   cursor: 'pointer',
   textAlign: 'center',
   touchAction: 'none',
+  whiteSpace: 'nowrap',
 };
 
 const rootEl = document.getElementById('root');

@@ -24,6 +24,7 @@ import {
   type ZombieState,
 } from '../shared/contracts.js';
 import { validateBuildPlacement, validateDirectorCast } from '../sim/engine.js';
+import { clampIndicatorToSafeViewport, getHudSafeInsets } from './layout.js';
 import { RagdollSystem, type ZombieRagdoll } from './ragdoll.js';
 import { createSpriteAtlas, type SpriteAtlas } from './sprites.js';
 import { SwordPhysicsSystem } from './swordPhysics.js';
@@ -44,6 +45,21 @@ interface DrawItem {
   draw: (ctx: CanvasRenderingContext2D) => void;
 }
 
+interface DamageNumberSlot {
+  active: boolean;
+  x: number;
+  y: number;
+  vy: number;
+  age: number;
+  maxAge: number;
+  text: string;
+  color: string;
+  crit: boolean;
+}
+
+const MAX_DAMAGE_NUMBERS = 32;
+const ZOMBIE_HIT_FLASH_MS = 110;
+
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
@@ -55,7 +71,7 @@ function lerp(a: number, b: number, t: number): number {
 /**
  * 60 fps 2D Canvas renderer with 3/4 top-down flat geometric extrusion,
  * Y-sorted draw order, 10 Hz -> 60 fps snapshot interpolation, zoom (0.65x-1.5x),
- * Keep exclusion zone ring, and off-screen Keep directional arrow.
+ * Keep exclusion zone ring, and safe-margin off-screen Keep directional arrow.
  */
 export class GameRenderer {
   private canvas: HTMLCanvasElement;
@@ -66,6 +82,9 @@ export class GameRenderer {
   private snapshotReceivedAt = 0;
   private snapshotIntervalMs = 100;
 
+  private prevDefenderPos = new Map<string, { x: number; y: number }>();
+  private prevZombiePos = new Map<string, { x: number; y: number }>();
+
   public camX = KEEP_CENTER_X;
   public camY = KEEP_CENTER_Y;
   public zoom = CAMERA_DEFAULT_ZOOM;
@@ -74,11 +93,33 @@ export class GameRenderer {
   private getOverlay: () => RenderOverlayState;
 
   private atlas: SpriteAtlas;
+  private floorCanvas: HTMLCanvasElement;
+  private vignetteCanvas: HTMLCanvasElement | null = null;
+  private vignetteW = 0;
+  private vignetteH = 0;
+
   private swordPhysics = new SwordPhysicsSystem();
   private ragdolls = new RagdollSystem();
   private seenEventIds = new Set<number>();
+  private zombieHitFlashUntil = new Map<string, number>();
+  private damageNumbers: DamageNumberSlot[] = Array.from({ length: MAX_DAMAGE_NUMBERS }, () => ({
+    active: false,
+    x: 0,
+    y: 0,
+    vy: 0,
+    age: 0,
+    maxAge: 0.65,
+    text: '',
+    color: '#ffffff',
+    crit: false,
+  }));
+  private damageCursor = 0;
   private lastSeenTick = -1;
   private lastFrameAt = 0;
+
+  private debugEnabled = false;
+  private avgFrameMs = 16.67;
+  private avgRenderMs = 1.0;
 
   constructor(canvas: HTMLCanvasElement, getOverlay: () => RenderOverlayState) {
     this.canvas = canvas;
@@ -89,16 +130,133 @@ export class GameRenderer {
     this.ctx = ctx;
     this.getOverlay = getOverlay;
     this.atlas = createSpriteAtlas();
+    this.floorCanvas = this.bakeArenaFloorCanvas();
+    this.debugEnabled =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('debug') === '1';
+  }
+
+  private bakeArenaFloorCanvas(): HTMLCanvasElement {
+    const c = document.createElement('canvas');
+    c.width = ARENA_WIDTH * TILE_SIZE;
+    c.height = ARENA_HEIGHT * TILE_SIZE;
+    const fctx = c.getContext('2d');
+    if (!fctx) return c;
+
+    // Base arena floor
+    fctx.fillStyle = '#1f2631';
+    fctx.fillRect(0, 0, c.width, c.height);
+
+    // Subtle tile checkerboard accents
+    fctx.fillStyle = '#232b37';
+    for (let y = 0; y < ARENA_HEIGHT; y++) {
+      for (let x = y % 2; x < ARENA_WIDTH; x += 2) {
+        fctx.fillRect(x * TILE_SIZE, y * TILE_SIZE, TILE_SIZE, TILE_SIZE);
+      }
+    }
+
+    // Crisp tactical grid lines
+    fctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+    fctx.lineWidth = Math.max(1, TILE_SIZE * 0.04);
+    fctx.beginPath();
+    for (let x = 0; x <= ARENA_WIDTH; x++) {
+      const px = x * TILE_SIZE;
+      fctx.moveTo(px, 0);
+      fctx.lineTo(px, c.height);
+    }
+    for (let y = 0; y <= ARENA_HEIGHT; y++) {
+      const py = y * TILE_SIZE;
+      fctx.moveTo(0, py);
+      fctx.lineTo(c.width, py);
+    }
+    fctx.stroke();
+
+    // Arena border extrusion frame
+    fctx.strokeStyle = '#475569';
+    fctx.lineWidth = TILE_SIZE * 0.2;
+    fctx.strokeRect(0, 0, c.width, c.height);
+    return c;
+  }
+
+  private ensureVignetteCanvas(width: number, height: number): HTMLCanvasElement {
+    if (this.vignetteCanvas && this.vignetteW === width && this.vignetteH === height) {
+      return this.vignetteCanvas;
+    }
+    const c = this.vignetteCanvas ?? document.createElement('canvas');
+    c.width = Math.max(1, Math.floor(width));
+    c.height = Math.max(1, Math.floor(height));
+    const vctx = c.getContext('2d');
+    if (vctx) {
+      const cx = c.width * 0.5;
+      const cy = c.height * 0.5;
+      const innerR = Math.min(c.width, c.height) * 0.28;
+      const outerR = Math.hypot(cx, cy);
+      const grad = vctx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
+      grad.addColorStop(0, 'rgba(220, 38, 38, 0)');
+      grad.addColorStop(0.65, 'rgba(220, 38, 38, 0.14)');
+      grad.addColorStop(1, 'rgba(185, 28, 28, 0.55)');
+      vctx.clearRect(0, 0, c.width, c.height);
+      vctx.fillStyle = grad;
+      vctx.fillRect(0, 0, c.width, c.height);
+    }
+    this.vignetteCanvas = c;
+    this.vignetteW = width;
+    this.vignetteH = height;
+    return c;
+  }
+
+  public resetTransientEffects(): void {
+    this.ragdolls.clear();
+    this.swordPhysics.clear();
+    this.seenEventIds.clear();
+    this.zombieHitFlashUntil.clear();
+    this.prevDefenderPos.clear();
+    this.prevZombiePos.clear();
+    this.lastSeenTick = -1;
+    this.prevSnapshot = null;
+    this.damageCursor = 0;
+    for (let i = 0; i < this.damageNumbers.length; i++) {
+      this.damageNumbers[i].active = false;
+    }
+  }
+
+  private spawnDamageNumber(
+    x: number,
+    y: number,
+    amount: number,
+    targetKind: 'ZOMBIE' | 'DEFENDER' | 'KEEP',
+    crit: boolean,
+    eventId: number,
+  ): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(amount) || amount <= 0) {
+      return;
+    }
+    const slot = this.damageNumbers[this.damageCursor];
+    this.damageCursor = (this.damageCursor + 1) % this.damageNumbers.length;
+    const jitter = ((eventId % 7) - 3) * 0.08;
+    slot.active = true;
+    slot.x = x + jitter;
+    slot.y = y - (targetKind === 'KEEP' ? 1.5 : 0.95);
+    slot.vy = crit ? -2.0 : -1.45;
+    slot.age = 0;
+    slot.maxAge = crit ? 0.72 : 0.58;
+    slot.text = `${Math.round(amount)}`;
+    slot.crit = crit;
+    slot.color = crit
+      ? '#fef08a'
+      : targetKind === 'DEFENDER'
+        ? '#f87171'
+        : targetKind === 'KEEP'
+          ? '#fb923c'
+          : '#ffffff';
   }
 
   public pushSnapshot(snapshot: MatchSnapshot): void {
     const now = performance.now();
 
-    // Detect match restart and clear transient ragdoll/sword state
+    // Detect match restart and clear transient ragdoll/sword/damage state
     if (this.lastSeenTick !== -1 && snapshot.tick < this.lastSeenTick) {
-      this.ragdolls.clear();
-      this.swordPhysics.clear();
-      this.seenEventIds.clear();
+      this.resetTransientEffects();
       this.prevSnapshot = snapshot;
     } else if (this.currSnapshot) {
       const dt = now - this.snapshotReceivedAt;
@@ -110,12 +268,27 @@ export class GameRenderer {
       this.prevSnapshot = snapshot;
     }
 
+    // Build O(1) lookup maps for previous entity positions
+    this.prevDefenderPos.clear();
+    this.prevZombiePos.clear();
+    if (this.prevSnapshot) {
+      for (let i = 0; i < this.prevSnapshot.defenders.length; i++) {
+        const d = this.prevSnapshot.defenders[i];
+        this.prevDefenderPos.set(d.id, { x: d.x, y: d.y });
+      }
+      for (let i = 0; i < this.prevSnapshot.zombies.length; i++) {
+        const z = this.prevSnapshot.zombies[i];
+        this.prevZombiePos.set(z.id, { x: z.x, y: z.y });
+      }
+    }
+
     this.lastSeenTick = snapshot.tick;
     this.currSnapshot = snapshot;
     this.snapshotReceivedAt = now;
 
-    // Trigger visual physics from newly arrived simulation events (deduplicated by event ID)
-    for (const ev of snapshot.events) {
+    // Trigger visual physics & pooled feedback from newly arrived simulation events
+    for (let i = 0; i < snapshot.events.length; i++) {
+      const ev = snapshot.events[i];
       if (this.seenEventIds.has(ev.id)) continue;
       this.seenEventIds.add(ev.id);
 
@@ -123,6 +296,11 @@ export class GameRenderer {
         this.swordPhysics.triggerSwing(ev.actorId, ev.angle, ev.coneDeg, ev.tier, ev.reach);
       } else if (ev.kind === 'ZOMBIE_DEATH') {
         this.ragdolls.spawnFromDeathEvent(ev);
+      } else if (ev.kind === 'DAMAGE') {
+        if (ev.targetKind === 'ZOMBIE') {
+          this.zombieHitFlashUntil.set(ev.targetId, now + ZOMBIE_HIT_FLASH_MS);
+        }
+        this.spawnDamageNumber(ev.x, ev.y, ev.amount, ev.targetKind, ev.crit, ev.id);
       }
     }
 
@@ -130,6 +308,12 @@ export class GameRenderer {
       const liveIds = new Set(snapshot.events.map((e) => e.id));
       for (const id of this.seenEventIds) {
         if (!liveIds.has(id)) this.seenEventIds.delete(id);
+      }
+    }
+
+    if (this.zombieHitFlashUntil.size > 128) {
+      for (const [id, until] of this.zombieHitFlashUntil) {
+        if (until <= now) this.zombieHitFlashUntil.delete(id);
       }
     }
   }
@@ -202,11 +386,10 @@ export class GameRenderer {
     id: string,
     currX: number,
     currY: number,
-    prevList: Array<{ id: string; x: number; y: number }> | undefined,
+    prevMap: Map<string, { x: number; y: number }>,
     alpha: number,
   ): { x: number; y: number } {
-    if (!prevList) return { x: currX, y: currY };
-    const prev = prevList.find((e) => e.id === id);
+    const prev = prevMap.get(id);
     if (!prev) return { x: currX, y: currY };
     // Avoid interpolating across large respawns/teleports
     if (Math.hypot(currX - prev.x, currY - prev.y) > 5) {
@@ -219,6 +402,7 @@ export class GameRenderer {
   }
 
   private render(now: number): void {
+    const renderStart = this.debugEnabled ? performance.now() : 0;
     const { width, height } = this.resizeIfNeeded();
     const ctx = this.ctx;
 
@@ -239,36 +423,41 @@ export class GameRenderer {
     const alpha = clamp((now - this.snapshotReceivedAt) / Math.max(40, this.snapshotIntervalMs), 0, 1);
 
     // Build rendered entity positions: zero interpolation lag on local hero in ROOM LOCAL,
-    // snappy reconciliation on local hero in multiplayer, smooth interpolation for remote entities/zombies.
+    // snappy reconciliation on local hero in multiplayer, smooth O(1) map interpolation for remote entities/zombies.
     const interpDefenders = snap.defenders.map((d) => {
       if (d.id === overlay.localEntityId) {
         if (overlay.isLocalMode || (Math.abs(d.vx) < 1e-4 && Math.abs(d.vy) < 1e-4)) {
           return d;
         }
         const localAlpha = clamp(alpha * 1.85, 0, 1);
-        const p = this.getInterpolatedPos(d.id, d.x, d.y, this.prevSnapshot?.defenders, localAlpha);
+        const p = this.getInterpolatedPos(d.id, d.x, d.y, this.prevDefenderPos, localAlpha);
         return { ...d, x: p.x, y: p.y };
       }
-      const p = this.getInterpolatedPos(d.id, d.x, d.y, this.prevSnapshot?.defenders, alpha);
+      const p = this.getInterpolatedPos(d.id, d.x, d.y, this.prevDefenderPos, alpha);
       return { ...d, x: p.x, y: p.y };
     });
     const interpZombies = snap.zombies.map((z) => {
-      const p = this.getInterpolatedPos(z.id, z.x, z.y, this.prevSnapshot?.zombies, alpha);
+      const p = this.getInterpolatedPos(z.id, z.x, z.y, this.prevZombiePos, alpha);
       return { ...z, x: p.x, y: p.y };
     });
 
-    const frameDt =
-      this.lastFrameAt === 0 ? 1 / 60 : clamp((now - this.lastFrameAt) / 1000, 0.001, 0.05);
+    const rawFrameMs = this.lastFrameAt === 0 ? 16.67 : Math.max(1, now - this.lastFrameAt);
+    const frameDt = this.lastFrameAt === 0 ? 1 / 60 : clamp(rawFrameMs / 1000, 0.001, 0.05);
     this.lastFrameAt = now;
+    if (this.debugEnabled) {
+      this.avgFrameMs = lerp(this.avgFrameMs, Math.min(rawFrameMs, 100), 0.1);
+    }
 
-    // Step visual 2D sword spring physics & articulated zombie ragdolls
+    // Step visual 2D sword spring physics, articulated zombie ragdolls, and pooled damage numbers
     this.swordPhysics.step(interpDefenders, frameDt);
     this.swordPhysics.prune(new Set(interpDefenders.map((d) => d.id)));
     this.ragdolls.step(frameDt);
+    this.stepDamageNumbers(frameDt);
 
     // Camera locks tightly to local hero (Director pans manually)
+    let localHero: DefenderState | null = null;
     if (overlay.localRole === 'DEFENDER' && overlay.localEntityId) {
-      const localHero = interpDefenders.find((d) => d.id === overlay.localEntityId);
+      localHero = interpDefenders.find((d) => d.id === overlay.localEntityId) ?? null;
       if (localHero) {
         if (overlay.isLocalMode) {
           this.camX = localHero.x;
@@ -287,7 +476,7 @@ export class GameRenderer {
     ctx.translate(width * 0.5 - this.camX * scale, height * 0.5 - this.camY * scale);
     ctx.scale(scale, scale);
 
-    // 1. Arena ground & subtle grid
+    // 1. Cached arena ground floor (single blit)
     this.drawArenaGround(ctx);
 
     // 2. Keep Exclusion Zone dashed ring (shown during telegraphs or in Director mode)
@@ -351,46 +540,89 @@ export class GameRenderer {
       item.draw(ctx);
     }
 
-    // 6. Combat VFX (Subtle Slash cone, Explosions, Turret Tracers)
+    // 6. Combat VFX (Crisp slash arcs, explosions, turret tracers, pooled damage numbers)
     this.drawEvents(ctx, snap);
+    this.drawDamageNumbers(ctx);
 
     ctx.restore();
 
-    // 7. Screen-space Off-screen Keep Arrow
-    this.drawOffscreenKeepArrow(ctx, snap, width, height);
+    // 7. Cached low-HP pulsing screen-edge danger vignette
+    if (localHero && !localHero.downed && localHero.hp / Math.max(1, localHero.maxHp) < 0.3) {
+      const vig = this.ensureVignetteCanvas(width, height);
+      const pulseAlpha = 0.515 + 0.165 * Math.sin(now * 0.011);
+      ctx.save();
+      ctx.globalAlpha = pulseAlpha;
+      ctx.drawImage(vig, 0, 0, width, height);
+      ctx.restore();
+    }
+
+    // 8. Screen-space Off-screen Keep Arrow (safe-clamped away from HUD/joystick/action dock)
+    this.drawOffscreenKeepArrow(ctx, snap, overlay, width, height);
+
+    // 9. Optional ?debug=1 FPS + frame-time badge
+    if (this.debugEnabled) {
+      const renderMs = performance.now() - renderStart;
+      this.avgRenderMs = lerp(this.avgRenderMs, renderMs, 0.15);
+      const insets = getHudSafeInsets(width, height, overlay.localRole);
+      const fps = Math.round(1000 / Math.max(1, this.avgFrameMs));
+      ctx.save();
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(10, insets.top + 4, 152, 22, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#e0f2fe';
+      ctx.font = '700 10px ui-monospace, SFMono-Regular, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        `${fps} FPS · ${this.avgRenderMs.toFixed(1)}ms · Z:${snap.zombies.length}`,
+        17,
+        insets.top + 15,
+      );
+      ctx.restore();
+    }
+  }
+
+  private stepDamageNumbers(dt: number): void {
+    for (let i = 0; i < this.damageNumbers.length; i++) {
+      const d = this.damageNumbers[i];
+      if (!d.active) continue;
+      d.age += dt;
+      if (d.age >= d.maxAge) {
+        d.active = false;
+        continue;
+      }
+      d.y += d.vy * dt;
+      d.vy *= 0.92;
+    }
+  }
+
+  private drawDamageNumbers(ctx: CanvasRenderingContext2D): void {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < this.damageNumbers.length; i++) {
+      const d = this.damageNumbers[i];
+      if (!d.active) continue;
+      const t = clamp(d.age / d.maxAge, 0, 1);
+      ctx.globalAlpha = 1 - t * t;
+      ctx.font = d.crit
+        ? '900 0.54px ui-sans-serif, system-ui, sans-serif'
+        : '800 0.42px ui-sans-serif, system-ui, sans-serif';
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.9)';
+      ctx.lineWidth = 0.08;
+      ctx.strokeText(d.text, d.x, d.y);
+      ctx.fillStyle = d.color;
+      ctx.fillText(d.text, d.x, d.y);
+    }
+    ctx.restore();
   }
 
   private drawArenaGround(ctx: CanvasRenderingContext2D): void {
-    // Base arena floor
-    ctx.fillStyle = '#1f2631';
-    ctx.fillRect(0, 0, ARENA_WIDTH, ARENA_HEIGHT);
-
-    // Subtle tile checkerboard accents
-    ctx.fillStyle = '#232b37';
-    for (let y = 0; y < ARENA_HEIGHT; y++) {
-      for (let x = (y % 2); x < ARENA_WIDTH; x += 2) {
-        ctx.fillRect(x, y, 1, 1);
-      }
-    }
-
-    // Crisp tactical grid lines
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
-    ctx.lineWidth = 0.04;
-    ctx.beginPath();
-    for (let x = 0; x <= ARENA_WIDTH; x++) {
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, ARENA_HEIGHT);
-    }
-    for (let y = 0; y <= ARENA_HEIGHT; y++) {
-      ctx.moveTo(0, y);
-      ctx.lineTo(ARENA_WIDTH, y);
-    }
-    ctx.stroke();
-
-    // Arena border extrusion frame
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 0.2;
-    ctx.strokeRect(0, 0, ARENA_WIDTH, ARENA_HEIGHT);
+    ctx.drawImage(this.floorCanvas, 0, 0, ARENA_WIDTH, ARENA_HEIGHT);
   }
 
   private drawKeepExclusionRing(ctx: CanvasRenderingContext2D, now: number): void {
@@ -403,6 +635,30 @@ export class GameRenderer {
     ctx.arc(KEEP_CENTER_X, KEEP_CENTER_Y, KEEP_EXCLUSION_RADIUS, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
+  }
+
+  private drawWorldPillLabel(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    text: string,
+    borderColor: string,
+    textColor: string,
+  ): void {
+    ctx.font = '800 0.34px ui-sans-serif, system-ui, sans-serif';
+    const w = Math.max(2.2, ctx.measureText(text).width + 0.5);
+    const h = 0.56;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = 0.06;
+    ctx.beginPath();
+    ctx.roundRect(x - w * 0.5, y - h * 0.5, w, h, 0.16);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = textColor;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x, y + 0.01);
   }
 
   private drawFrenzyZones(ctx: CanvasRenderingContext2D, snap: MatchSnapshot, now: number): void {
@@ -427,6 +683,16 @@ export class GameRenderer {
       ctx.beginPath();
       ctx.arc(zone.x, zone.y, zone.radius - 0.18, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ratio);
       ctx.stroke();
+
+      // Clear world-space pill label so players immediately read what purple zone means
+      this.drawWorldPillLabel(
+        ctx,
+        zone.x,
+        zone.y - zone.radius + 0.42,
+        '⚡ ZOMBIE FRENZY (+35% SPD)',
+        '#e879f9',
+        '#f5d0fe',
+      );
       ctx.restore();
     }
   }
@@ -488,7 +754,29 @@ export class GameRenderer {
         ctx.beginPath();
         ctx.arc(tel.x, tel.y, tel.radius * 0.65, 0, Math.PI * 2);
         ctx.stroke();
+        ctx.setLineDash([]);
       }
+
+      // Label + countdown timer
+      const title =
+        tel.kind === 'FRENZY'
+          ? '⚡ FRENZY BUFF'
+          : tel.kind === 'HORDE_12'
+            ? 'HORDE ×12'
+            : tel.kind === 'PACK_5'
+              ? 'PACK ×5'
+              : 'SPAWN ×1';
+      const timeLabel = tel.spawningActive ? 'LIVE' : `${Math.max(0, tel.remaining).toFixed(1)}s`;
+      const pillBorder = isFrenzy ? '#e879f9' : isHorde ? '#ef4444' : '#f97316';
+      const pillText = isFrenzy ? '#f5d0fe' : isHorde ? '#fecaca' : '#ffedd5';
+      this.drawWorldPillLabel(
+        ctx,
+        tel.x,
+        tel.y - tel.radius - 0.34,
+        `${title} · ${timeLabel}`,
+        pillBorder,
+        pillText,
+      );
       ctx.restore();
     }
   }
@@ -498,13 +786,13 @@ export class GameRenderer {
     snap: MatchSnapshot,
     overlay: RenderOverlayState,
   ): void {
-    if (!overlay.pointerActive) return;
+    if (!overlay.pointerActive || snap.phase === 'ENDED') return;
 
     const fakeMatch = snap as unknown as MatchState;
 
     if (overlay.localRole === 'DEFENDER' && overlay.selectedBuild && overlay.localEntityId) {
       const def = snap.defenders.find((d) => d.id === overlay.localEntityId);
-      if (!def) return;
+      if (!def || def.downed) return;
       const tileX = Math.floor(overlay.pointerWorldX);
       const tileY = Math.floor(overlay.pointerWorldY);
       const check = validateBuildPlacement(fakeMatch, def, overlay.selectedBuild, tileX, tileY);
@@ -732,26 +1020,33 @@ export class GameRenderer {
   }
 
   private drawRagdollGroundEffects(ctx: CanvasRenderingContext2D): void {
-    // 1. Soft elliptical ground shadows beneath each ragdoll's pelvis
-    for (const rag of this.ragdolls.getRagdolls()) {
-      const pelvis = rag.nodes[2];
-      const shadowScale = clamp(1 - pelvis.z * 0.25, 0.45, 1.0);
+    const ragdolls = this.ragdolls.getRagdolls();
+    if (ragdolls.length > 0) {
+      // 1. Batched ground shadows beneath each ragdoll's pelvis (single save/restore)
       ctx.save();
-      ctx.globalAlpha = rag.alpha * 0.32;
       ctx.fillStyle = '#000000';
-      ctx.beginPath();
-      ctx.ellipse(pelvis.x, pelvis.y + 0.08, 0.46 * shadowScale, 0.22 * shadowScale, 0, 0, Math.PI * 2);
-      ctx.fill();
+      for (let i = 0; i < ragdolls.length; i++) {
+        const rag = ragdolls[i];
+        const pelvis = rag.nodes[2];
+        const shadowScale = clamp(1 - pelvis.z * 0.25, 0.45, 1.0);
+        ctx.globalAlpha = rag.alpha * 0.32;
+        ctx.beginPath();
+        ctx.ellipse(pelvis.x, pelvis.y + 0.08, 0.46 * shadowScale, 0.22 * shadowScale, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.restore();
     }
 
-    // 2. Impact pixel droplets popped out on zombie kills
-    for (const p of this.ragdolls.getParticles()) {
-      const alpha = clamp(1 - p.age / p.maxAge, 0, 1);
+    const particles = this.ragdolls.getParticles();
+    if (particles.length > 0) {
+      // 2. Batched impact pixel droplets (single save/restore)
       ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle = p.color;
-      ctx.fillRect(p.x - p.size * 0.5, p.y - p.z * 0.55 - p.size * 0.5, p.size, p.size);
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        ctx.globalAlpha = clamp(1 - p.age / p.maxAge, 0, 1);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(p.x - p.size * 0.5, p.y - p.z * 0.55 - p.size * 0.5, p.size, p.size);
+      }
       ctx.restore();
     }
   }
@@ -893,28 +1188,28 @@ export class GameRenderer {
       const activeAngle = swordPose ? swordPose.angle : def.facingAngle;
       const recoil = swordPose ? swordPose.recoil : 0;
 
-      // Tapered blade smear trail during physics sword swings
+      // Tapered blade smear trail during physics sword swings (batched save/restore)
       if (swordPose && swordPose.trail.length >= 2) {
         const trailColor =
           def.swordTier === 3
-            ? [255, 110, 82]
+            ? '255, 110, 82'
             : def.swordTier === 2
-              ? [250, 214, 90]
-              : [236, 244, 255];
+              ? '250, 214, 90'
+              : '236, 244, 255';
+        const widthBase = def.swordTier === 3 ? 0.34 : def.swordTier === 2 ? 0.24 : 0.16;
+        ctx.save();
+        ctx.lineCap = 'round';
         for (let i = 0; i < swordPose.trail.length - 1; i++) {
           const p0 = swordPose.trail[i];
           const p1 = swordPose.trail[i + 1];
-          const widthBase = def.swordTier === 3 ? 0.34 : def.swordTier === 2 ? 0.24 : 0.16;
-          ctx.save();
-          ctx.strokeStyle = `rgba(${trailColor[0]}, ${trailColor[1]}, ${trailColor[2]}, ${p0.alpha * 0.72})`;
+          ctx.strokeStyle = `rgba(${trailColor}, ${p0.alpha * 0.72})`;
           ctx.lineWidth = widthBase * p0.alpha;
-          ctx.lineCap = 'round';
           ctx.beginPath();
           ctx.moveTo(p0.x, p0.y);
           ctx.lineTo(p1.x, p1.y);
           ctx.stroke();
-          ctx.restore();
         }
+        ctx.restore();
       }
 
       // Physics-driven tiered pixel sword rotated around grip pivot
@@ -935,8 +1230,23 @@ export class GameRenderer {
       ctx.drawImage(sword.canvas, -pivotWorldX, -pivotWorldY, drawW, drawH);
       ctx.restore();
 
-      // HP bar
-      this.drawWorldBar(ctx, def.x - 0.55, def.y - 1.72, 1.1, 0.15, def.hp / def.maxHp, '#22c55e');
+      // Persistent high-contrast overhead HP bar (green >50%, amber 30-50%, pulsing red <=30%)
+      const hpRatio = clamp(def.hp / Math.max(1, def.maxHp), 0, 1);
+      const hpColor =
+        hpRatio > 0.5
+          ? '#22c55e'
+          : hpRatio > 0.3
+            ? '#f59e0b'
+            : Math.sin(now * 0.015) > 0
+              ? '#ef4444'
+              : '#fca5a5';
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.96)';
+      ctx.fillRect(def.x - 0.62, def.y - 1.77, 1.24, 0.22);
+      ctx.strokeStyle = isLocal ? '#f8fafc' : '#94a3b8';
+      ctx.lineWidth = 0.03;
+      ctx.strokeRect(def.x - 0.62, def.y - 1.77, 1.24, 0.22);
+      ctx.fillStyle = hpColor;
+      ctx.fillRect(def.x - 0.58, def.y - 1.73, 1.16 * hpRatio, 0.14);
     } else {
       // Downed revive progress ring
       ctx.save();
@@ -966,17 +1276,18 @@ export class GameRenderer {
     ctx.fillStyle = def.connected ? '#e2e8f0' : '#94a3b8';
     ctx.font = '600 0.34px ui-sans-serif, system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(def.connected ? def.name : `${def.name} (DC)`, def.x, def.y - (def.downed ? 1.25 : 1.9));
+    ctx.fillText(def.connected ? def.name : `${def.name} (DC)`, def.x, def.y - (def.downed ? 1.25 : 1.94));
   }
 
   private drawZombie(ctx: CanvasRenderingContext2D, z: ZombieState, now: number): void {
     const r = z.radius;
     const staggered = z.staggerTimer > 0;
+    const hitFlashing = now < (this.zombieHitFlashUntil.get(z.id) ?? 0);
     const spriteSet = z.frenzied ? this.atlas.zombieFrenzied : this.atlas.zombieNormal;
     const frameIdx = Math.floor(now / 220 + z.x * 2) % spriteSet.walk.length;
     const frame = spriteSet.walk[Math.abs(frameIdx)];
     const flipX = Math.cos(z.facingAngle) < -0.15;
-    const shakeX = staggered ? Math.sin(now * 0.08) * 0.06 : 0;
+    const shakeX = staggered ? Math.sin(now * 0.08) * 0.06 : hitFlashing ? Math.sin(now * 0.18) * 0.04 : 0;
 
     // Ground shadow
     ctx.fillStyle = 'rgba(0, 0, 0, 0.34)';
@@ -987,10 +1298,10 @@ export class GameRenderer {
     // Frenzied subtle aura ring at feet
     if (z.frenzied) {
       ctx.save();
-      ctx.strokeStyle = 'rgba(244, 114, 182, 0.6)';
-      ctx.lineWidth = 0.06;
+      ctx.strokeStyle = 'rgba(244, 114, 182, 0.65)';
+      ctx.lineWidth = 0.07;
       ctx.beginPath();
-      ctx.ellipse(z.x, z.y + 0.06, r * 1.25, r * 0.72, 0, 0, Math.PI * 2);
+      ctx.ellipse(z.x, z.y + 0.06, r * 1.28, r * 0.75, 0, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
@@ -1007,7 +1318,11 @@ export class GameRenderer {
       ctx.scale(-1, 1);
     }
     ctx.drawImage(frame, -spriteW * 0.5, -spriteH + 0.06, spriteW, spriteH);
-    if (staggered) {
+    if (hitFlashing) {
+      ctx.globalAlpha = 0.72;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(-spriteW * 0.36, -spriteH * 0.9, spriteW * 0.72, spriteH * 0.84);
+    } else if (staggered) {
       ctx.globalAlpha = 0.45;
       ctx.fillStyle = '#fef08a';
       ctx.fillRect(-spriteW * 0.32, -spriteH * 0.85, spriteW * 0.64, spriteH * 0.78);
@@ -1020,17 +1335,23 @@ export class GameRenderer {
   }
 
   private drawEvents(ctx: CanvasRenderingContext2D, snap: MatchSnapshot): void {
-    for (const ev of snap.events) {
+    for (let i = 0; i < snap.events.length; i++) {
+      const ev = snap.events[i];
       if (ev.kind === 'SLASH') {
-        // Subtle cone highlight so the physics-driven pixel sword & smear trail take center stage
         const halfRad = ((ev.coneDeg * Math.PI) / 180) * 0.5;
         const alpha = clamp(ev.ttl / 0.18, 0, 1);
         const color =
           ev.tier === 3
-            ? `rgba(251, 146, 60, ${0.22 * alpha})`
+            ? `rgba(251, 146, 60, ${0.24 * alpha})`
             : ev.tier === 2
-              ? `rgba(250, 204, 21, ${0.19 * alpha})`
-              : `rgba(226, 232, 240, ${0.16 * alpha})`;
+              ? `rgba(250, 204, 21, ${0.21 * alpha})`
+              : `rgba(226, 232, 240, ${0.18 * alpha})`;
+        const rimColor =
+          ev.tier === 3
+            ? `rgba(255, 237, 213, ${0.95 * alpha})`
+            : ev.tier === 2
+              ? `rgba(254, 240, 138, ${0.92 * alpha})`
+              : `rgba(248, 250, 252, ${0.9 * alpha})`;
 
         ctx.save();
         ctx.fillStyle = color;
@@ -1039,6 +1360,14 @@ export class GameRenderer {
         ctx.arc(ev.x, ev.y - 0.35, ev.reach, ev.angle - halfRad, ev.angle + halfRad);
         ctx.closePath();
         ctx.fill();
+
+        // Crisp outer crescent stroke for readable mobile swing feedback
+        ctx.strokeStyle = rimColor;
+        ctx.lineWidth = (ev.tier === 3 ? 0.14 : ev.tier === 2 ? 0.1 : 0.08) * alpha;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(ev.x, ev.y - 0.35, ev.reach * 0.96, ev.angle - halfRad, ev.angle + halfRad);
+        ctx.stroke();
         ctx.restore();
       } else if (ev.kind === 'EXPLOSION') {
         const progress = clamp(1 - ev.ttl / 0.3, 0, 1);
@@ -1085,73 +1414,57 @@ export class GameRenderer {
     ctx.fillRect(x + 0.03, y + 0.03, Math.max(0, (w - 0.06) * r), h - 0.06);
   }
 
-  /** Draw directional Keep indicator pinned to viewport edge whenever Keep is off-screen. */
+  /** Draw directional Keep indicator safely clamped clear of HUD, joystick, and action dock. */
   private drawOffscreenKeepArrow(
     ctx: CanvasRenderingContext2D,
     snap: MatchSnapshot,
+    overlay: RenderOverlayState,
     width: number,
     height: number,
   ): void {
     const keepScreen = this.worldToScreen(KEEP_CENTER_X, KEEP_CENTER_Y);
-    const pad = 42;
-    const isOffscreen =
-      keepScreen.x < pad ||
-      keepScreen.x > width - pad ||
-      keepScreen.y < pad ||
-      keepScreen.y > height - pad;
+    const insets = getHudSafeInsets(width, height, overlay.localRole);
+    const ind = clampIndicatorToSafeViewport(keepScreen.x, keepScreen.y, width, height, insets);
+    if (!ind.visible) return;
 
-    if (!isOffscreen) return;
-
-    const cx = width * 0.5;
-    const cy = height * 0.5;
-    const dx = keepScreen.x - cx;
-    const dy = keepScreen.y - cy;
-    const angle = Math.atan2(dy, dx);
-
-    const halfW = width * 0.5 - pad;
-    const halfH = height * 0.5 - pad;
-    const scaleX = Math.abs(dx) > 1e-4 ? halfW / Math.abs(dx) : Number.POSITIVE_INFINITY;
-    const scaleY = Math.abs(dy) > 1e-4 ? halfH / Math.abs(dy) : Number.POSITIVE_INFINITY;
-    const t = Math.min(scaleX, scaleY);
-
-    const ix = cx + dx * t;
-    const iy = cy + dy * t;
     const hpPct = Math.ceil((snap.keep.hp / Math.max(1, snap.keep.maxHp)) * 100);
     const distTiles = Math.round(Math.hypot(KEEP_CENTER_X - this.camX, KEEP_CENTER_Y - this.camY));
+    const accent = hpPct <= 30 ? '#ef4444' : '#38bdf8';
 
     ctx.save();
-    ctx.translate(ix, iy);
+    ctx.translate(ind.x, ind.y);
 
     // Arrow chevron pointing toward Keep
     ctx.save();
-    ctx.rotate(angle);
-    ctx.fillStyle = hpPct <= 30 ? '#ef4444' : '#38bdf8';
+    ctx.translate(0, -10);
+    ctx.rotate(ind.angle);
+    ctx.fillStyle = accent;
     ctx.strokeStyle = '#0f172a';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(16, 0);
-    ctx.lineTo(-10, -10);
-    ctx.lineTo(-5, 0);
-    ctx.lineTo(-10, 10);
+    ctx.moveTo(13, 0);
+    ctx.lineTo(-9, -8);
+    ctx.lineTo(-4, 0);
+    ctx.lineTo(-9, 8);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
     ctx.restore();
 
-    // Label pill behind arrow
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-    ctx.strokeStyle = hpPct <= 30 ? '#ef4444' : '#38bdf8';
+    // Label pill cleanly inside safe bounds
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+    ctx.strokeStyle = accent;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.roundRect(-34, 14, 68, 22, 6);
+    ctx.roundRect(-42, 3, 84, 21, 6);
     ctx.fill();
     ctx.stroke();
 
     ctx.fillStyle = '#f8fafc';
-    ctx.font = '700 11px ui-sans-serif, system-ui, sans-serif';
+    ctx.font = '700 10.5px ui-sans-serif, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(`KEEP ${hpPct}% · ${distTiles}m`, 0, 25);
+    ctx.fillText(`KEEP ${hpPct}% · ${distTiles}m`, 0, 13.5);
     ctx.restore();
   }
 }

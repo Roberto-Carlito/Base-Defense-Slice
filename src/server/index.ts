@@ -299,6 +299,10 @@ export function createGameServer(options: GameServerOptions = {}): GameServerHan
         def.vy = 0;
         def.manualAttack = false;
         def.swingRequested = false;
+        def.swingBufferTimer = 0;
+        def.dashBufferTimer = 0;
+        def.bufferedSwingAimAngle = null;
+        def.bufferedSwingManualAim = false;
       }
     } else if (session.role === 'DIRECTOR') {
       if (room.state.director.controllerId === session.entityId) {

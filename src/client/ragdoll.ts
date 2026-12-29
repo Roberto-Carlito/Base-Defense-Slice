@@ -52,8 +52,8 @@ export interface ImpactParticle {
   maxAge: number;
 }
 
-const MAX_RAGDOLLS = 48;
-const MAX_PARTICLES = 180;
+const MAX_RAGDOLLS = 32;
+const MAX_PARTICLES = 120;
 const RAGDOLL_FADE_START = 3.2;
 const RAGDOLL_LIFETIME = 4.5;
 const GRAVITY = 28.0;
@@ -95,10 +95,10 @@ export class RagdollSystem {
 
   public spawnFromDeathEvent(ev: ZombieDeathEvent): ZombieRagdoll {
     const id = this.nextId++;
-    const cx = ev.x;
-    const cy = ev.y;
-    const impX = ev.impulseX;
-    const impY = ev.impulseY;
+    const cx = Number.isFinite(ev.x) ? ev.x : ARENA_WIDTH * 0.5;
+    const cy = Number.isFinite(ev.y) ? ev.y : ARENA_HEIGHT * 0.5;
+    const impX = Number.isFinite(ev.impulseX) ? clamp(ev.impulseX, -20, 20) : 0;
+    const impY = Number.isFinite(ev.impulseY) ? clamp(ev.impulseY, -20, 20) : 0;
     const impMag = Math.hypot(impX, impY);
 
     // Stronger upward pop on explosions and heavy T3 sword hits
@@ -234,15 +234,18 @@ export class RagdollSystem {
   }
 
   public step(dt: number): void {
-    const stepDt = dt > 0.05 ? 0.05 : dt < 0 ? 0 : dt;
+    const stepDt = Number.isFinite(dt) ? (dt > 0.05 ? 0.05 : dt < 0 ? 0 : dt) : 0;
     if (stepDt <= 0) return;
 
-    // 1. Update articulated ragdolls
+    // 1. Update articulated ragdolls (O(1) swap-remove on expiry)
     for (let i = this.ragdolls.length - 1; i >= 0; i--) {
       const rag = this.ragdolls[i];
       rag.age += stepDt;
       if (rag.age >= rag.maxAge) {
-        this.ragdolls.splice(i, 1);
+        const last = this.ragdolls.pop()!;
+        if (i < this.ragdolls.length) {
+          this.ragdolls[i] = last;
+        }
         continue;
       }
 
@@ -303,12 +306,15 @@ export class RagdollSystem {
       }
     }
 
-    // 2. Update impact pixel droplets
+    // 2. Update impact pixel droplets (O(1) swap-remove on expiry)
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.age += stepDt;
       if (p.age >= p.maxAge) {
-        this.particles.splice(i, 1);
+        const last = this.particles.pop()!;
+        if (i < this.particles.length) {
+          this.particles[i] = last;
+        }
         continue;
       }
       if (p.z > 0 || p.vz > 0) {

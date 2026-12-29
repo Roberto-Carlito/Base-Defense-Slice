@@ -42,6 +42,8 @@ export const DASH_DISTANCE = 3.2;
 export const DASH_DURATION = 0.2;
 export const DASH_IFRAMES = 0.2;
 export const DASH_COOLDOWN = 3.5;
+export const SWING_INPUT_BUFFER = 0.14; // 140ms mobile input buffer
+export const DASH_INPUT_BUFFER = 0.14; // 140ms mobile input buffer
 
 export type SwordTier = 1 | 2 | 3;
 
@@ -235,6 +237,10 @@ export interface DefenderState {
   aimAngle: number;
   manualAttack: boolean;
   swingRequested: boolean;
+  swingBufferTimer: number;
+  dashBufferTimer: number;
+  bufferedSwingAimAngle: number | null;
+  bufferedSwingManualAim: boolean;
   // Combat & movement timers
   attackCooldown: number;
   dashCooldown: number;
@@ -357,6 +363,17 @@ export type SimEvent =
       impulseY: number;
       frenzied: boolean;
       cause: 'SWORD' | 'EXPLOSION' | 'TURRET';
+      ttl: number;
+    }
+  | {
+      id: number;
+      kind: 'DAMAGE';
+      targetId: string;
+      targetKind: 'ZOMBIE' | 'DEFENDER' | 'KEEP';
+      x: number;
+      y: number;
+      amount: number;
+      crit: boolean;
       ttl: number;
     };
 

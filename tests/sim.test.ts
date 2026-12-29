@@ -16,6 +16,7 @@ import {
 import { AI_DIRECTOR_ACTOR_ID, pickDirectorAiCommands } from '../src/sim/directorAi.js';
 import {
   addDefender,
+  cloneMatchSnapshot,
   createMatch,
   enqueueCommand,
   setDirectorMode,
@@ -614,5 +615,140 @@ describe('Greybox Vertical Slice Simulation Engine', () => {
       expect(turretDeath.cause).toBe('TURRET');
       expect(turretDeath.impulseX).toBeGreaterThan(0);
     }
+  });
+
+  it('140ms SWING & DASH input buffers fire immediately on cooldown expiry and DASH cancels SWING recovery', () => {
+    const state = createMatch({ seed: 601 });
+    const def = addDefender(state, 'def_buf', 'Knight');
+    state.phase = 'SIEGE';
+    state.director.mode = 'HUMAN';
+    def.x = 12;
+    def.y = 16;
+
+    // 1. SWING pressed 0.1s before attackCooldown expires -> buffers and fires on tick 2
+    def.attackCooldown = 0.1;
+    enqueueCommand(state, { type: 'DEF_SWING', actorId: def.id });
+    stepMatch(state, FIXED_DT);
+    expect(state.events.filter((e) => e.kind === 'SLASH')).toHaveLength(0);
+    expect(def.swingBufferTimer).toBeGreaterThan(0);
+
+    stepMatch(state, FIXED_DT);
+    expect(state.events.filter((e) => e.kind === 'SLASH')).toHaveLength(1);
+    expect(def.swingBufferTimer).toBe(0);
+
+    // 2. DASH pressed during active swing recovery (attackCooldown > 0) cancels attackCooldown to 0 immediately
+    expect(def.attackCooldown).toBeGreaterThan(0);
+    enqueueCommand(state, { type: 'DEF_DASH', actorId: def.id });
+    stepMatch(state, FIXED_DT);
+    expect(def.dashTimer).toBeGreaterThan(0);
+    expect(def.attackCooldown).toBe(0);
+
+    // 3. DASH pressed 0.1s before dashCooldown expires -> buffers and fires when cooldown reaches 0
+    def.dashTimer = 0;
+    def.dashCooldown = 0.1;
+    enqueueCommand(state, { type: 'DEF_DASH', actorId: def.id });
+    stepMatch(state, FIXED_DT);
+    expect(def.dashTimer).toBe(0);
+    expect(def.dashBufferTimer).toBeGreaterThan(0);
+
+    stepMatch(state, FIXED_DT);
+    expect(def.dashTimer).toBeGreaterThan(0);
+    expect(def.dashBufferTimer).toBe(0);
+  });
+
+  it('Mobile aim-while-kiting snaps manual SWING toward nearest zombie within 1.8x reach while keeping retreat movement', () => {
+    const state = createMatch({ seed: 602 });
+    const def = addDefender(state, 'def_kite', 'Kiter');
+    state.phase = 'SIEGE';
+    state.director.mode = 'HUMAN';
+    def.x = 12;
+    def.y = 16;
+
+    // Zombie is east (+X) at distance 2.9 tiles (beyond T1 reach 2.1, inside 1.8x reach = 3.78 + 0.38)
+    const z = makeZombie('z_east', 14.9, 16, 60, 0);
+    z.speed = 0;
+    state.zombies.push(z);
+
+    // Player retreats west (-X) and taps SWING with no explicit manualAim angle
+    enqueueCommand(state, { type: 'DEF_MOVE', actorId: def.id, moveX: -1, moveY: 0 });
+    enqueueCommand(state, { type: 'DEF_SWING', actorId: def.id });
+    stepMatch(state, FIXED_DT);
+
+    expect(def.vx).toBeCloseTo(-5.5, 5); // Retreat preserved
+    const slashEv = state.events.find((e) => e.kind === 'SLASH');
+    expect(slashEv).toBeDefined();
+    if (slashEv?.kind === 'SLASH') {
+      expect(Math.cos(slashEv.angle)).toBeGreaterThan(0.9); // Aim snapped east toward zombie!
+    }
+  });
+
+  it('Enemy separation steering fans stacked zombies out without NaN or Keep penetration', () => {
+    const state = createMatch({ seed: 603 });
+    const def = addDefender(state, 'def_sep', 'Knight');
+    def.x = 10;
+    def.y = 16;
+    state.phase = 'SIEGE';
+    state.director.mode = 'HUMAN';
+
+    // Stack 8 zombies on the exact same coordinate just outside the Keep east wall
+    for (let i = 0; i < 8; i++) {
+      state.zombies.push(makeZombie(`z_stack_${i}`, 28.5, 16.0, 60, 12));
+    }
+
+    for (let t = 0; t < 20; t++) {
+      stepMatch(state, FIXED_DT);
+    }
+
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const z of state.zombies) {
+      expect(Number.isFinite(z.x)).toBe(true);
+      expect(Number.isFinite(z.y)).toBe(true);
+      minY = Math.min(minY, z.y);
+      maxY = Math.max(maxY, z.y);
+      // Outside Keep 4x4 footprint [22..26] x [14..18]
+      const insideKeep = z.x > 22.1 && z.x < 25.9 && z.y > 14.1 && z.y < 17.9;
+      expect(insideKeep).toBe(false);
+    }
+    expect(maxY - minY).toBeGreaterThan(0.9);
+  });
+
+  it('Dead zombies cannot take extra hits or emit duplicate ZOMBIE_DEATH / DAMAGE events', () => {
+    const state = createMatch({ seed: 604 });
+    const def = addDefender(state, 'def_clean', 'Slayer');
+    def.x = 12;
+    def.y = 16;
+    state.phase = 'SIEGE';
+    state.director.mode = 'HUMAN';
+
+    const alreadyDead = makeZombie('z_dead', 13.0, 16, 0, 0);
+    const living = makeZombie('z_live', 13.2, 16, 20, 0);
+    state.zombies.push(alreadyDead, living);
+
+    enqueueCommand(state, { type: 'DEF_SWING', actorId: def.id });
+    stepMatch(state, FIXED_DT);
+
+    const deaths = state.events.filter((e) => e.kind === 'ZOMBIE_DEATH');
+    const dmg = state.events.filter((e) => e.kind === 'DAMAGE' && e.targetKind === 'ZOMBIE');
+    expect(deaths).toHaveLength(1);
+    expect(dmg).toHaveLength(1);
+    expect(state.zombies).toHaveLength(0);
+  });
+
+  it('cloneMatchSnapshot produces an isolated deep copy without mutating MatchState', () => {
+    const state = createMatch({ seed: 605 });
+    addDefender(state, 'def_snap', 'Knight');
+    state.zombies.push(makeZombie('z_snap', 16, 16, 60, 12));
+    state.phase = 'SIEGE';
+
+    const snap = cloneMatchSnapshot(state);
+    expect('commandQueue' in snap).toBe(false);
+    snap.defenders[0].hp = 1;
+    snap.zombies[0].x = 99;
+    snap.keep.hp = 5;
+
+    expect(state.defenders[0].hp).toBe(100);
+    expect(state.zombies[0].x).toBe(16);
+    expect(state.keep.hp).toBe(1000);
   });
 });

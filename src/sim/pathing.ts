@@ -329,36 +329,50 @@ export function stepZombiePathingAndCombat(
     }
   }
 
-  // 4. Direct steering + light zombie-zombie separation
+  // 4. Direct steering + strong boid separation so packs fan out instead of forming a conga-line
   let sepX = 0;
   let sepY = 0;
-  const minSep = zombie.radius * 2.05;
+  const minSep = zombie.radius * 2.65; // ~1.0 tile comfortable arc spacing
   const minSepSq = minSep * minSep;
+  // Deterministic flank sign per zombie id so trailing zombies fan alternately left/right
+  const idCode = zombie.id.charCodeAt(zombie.id.length - 1) || 0;
+  const flankSign = idCode % 2 === 0 ? 1 : -1;
 
   for (const other of state.zombies) {
     if (other.id === zombie.id || other.hp <= 0) continue;
     const ox = zombie.x - other.x;
     const oy = zombie.y - other.y;
     const od2 = ox * ox + oy * oy;
-    if (od2 > 1e-6 && od2 < minSepSq) {
-      const od = Math.sqrt(od2);
-      const push = (minSep - od) / minSep;
-      sepX += (ox / od) * push;
-      sepY += (oy / od) * push;
+    if (od2 < minSepSq) {
+      if (od2 > 1e-6) {
+        const od = Math.sqrt(od2);
+        const push = (minSep - od) / minSep;
+        sepX += (ox / od) * push;
+        sepY += (oy / od) * push;
+      } else {
+        // Exactly overlapping: separate along deterministic perpendicular
+        sepX += -dirY * flankSign * 0.8 + (dirX === 0 && dirY === 0 ? flankSign * 0.8 : 0);
+        sepY += dirX * flankSign * 0.8;
+      }
     }
   }
 
-  let steerX = dirX + sepX * 0.55;
-  let steerY = dirY + sepY * 0.55;
+  let steerX = dirX + sepX * 1.35;
+  let steerY = dirY + sepY * 1.35;
   const steerLen = Math.hypot(steerX, steerY);
   if (steerLen > 1e-6) {
     steerX /= steerLen;
     steerY /= steerLen;
+  } else {
+    steerX = dirX;
+    steerY = dirY;
   }
 
+  const nextX = zombie.x + steerX * effectiveSpeed * dt;
+  const nextY = zombie.y + steerY * effectiveSpeed * dt;
   const nextPos = {
-    x: zombie.x + steerX * effectiveSpeed * dt,
-    y: zombie.y + steerY * effectiveSpeed * dt,
+    x: Number.isFinite(nextX) ? nextX : zombie.x,
+    y: Number.isFinite(nextY) ? nextY : zombie.y,
   };
 
   // Resolve static collisions; if movement hits a solid Barricade/Turret, chew it immediately
@@ -369,5 +383,61 @@ export function stepZombiePathingAndCombat(
   if (collidedDeployable && zombie.attackCooldown <= 0) {
     callbacks.onDamageDeployable(collidedDeployable, effectiveDamage);
     zombie.attackCooldown = ZOMBIE_ATTACK_INTERVAL;
+  }
+}
+
+/**
+ * Single fast pairwise separation pass for living zombies so stacked packs
+ * fan out smoothly while respecting arena walls, Keep footprint, and solid deployables.
+ */
+export function resolveZombiePairwiseSeparation(state: MatchState): void {
+  const zombies = state.zombies;
+  const count = zombies.length;
+  if (count < 2) return;
+
+  for (let i = 0; i < count; i++) {
+    const a = zombies[i];
+    if (a.hp <= 0) continue;
+    for (let j = i + 1; j < count; j++) {
+      const b = zombies[j];
+      if (b.hp <= 0) continue;
+
+      const minDist = (a.radius + b.radius) * 1.075; // 2.15 * radius for equal radii
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 >= minDist * minDist) continue;
+
+      let nx: number;
+      let ny: number;
+      let overlap: number;
+      if (d2 > 1e-8) {
+        const d = Math.sqrt(d2);
+        nx = dx / d;
+        ny = dy / d;
+        overlap = minDist - d;
+      } else {
+        const angle = ((i * 7 + j * 13) % 16) * (Math.PI / 8);
+        nx = Math.cos(angle);
+        ny = Math.sin(angle);
+        overlap = minDist * 0.5;
+      }
+
+      const push = overlap * 0.42;
+      a.x -= nx * push;
+      a.y -= ny * push;
+      b.x += nx * push;
+      b.y += ny * push;
+    }
+  }
+
+  for (let i = 0; i < count; i++) {
+    const z = zombies[i];
+    if (z.hp <= 0) continue;
+    if (!Number.isFinite(z.x) || !Number.isFinite(z.y)) {
+      z.x = ARENA_WIDTH * 0.5;
+      z.y = 2;
+    }
+    resolveStaticCollisions(z, z.radius, state.deployables);
   }
 }

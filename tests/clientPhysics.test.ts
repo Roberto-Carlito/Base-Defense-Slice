@@ -26,6 +26,10 @@ function makeDefender(id = 'def_1', tier: 1 | 2 | 3 = 1): DefenderState {
     aimAngle: 0,
     manualAttack: false,
     swingRequested: false,
+    swingBufferTimer: 0,
+    dashBufferTimer: 0,
+    bufferedSwingAimAngle: null,
+    bufferedSwingManualAim: false,
     attackCooldown: 0,
     dashCooldown: 0,
     dashTimer: 0,
@@ -82,7 +86,7 @@ describe('Client 2D Sword & Ragdoll Physics (Headless)', () => {
     expect(settled.trail).toHaveLength(0);
   });
 
-  it('RagdollSystem applies directional impulse, bounces above ground, preserves bone constraints, caps at 48, and expires', () => {
+  it('RagdollSystem applies directional impulse, bounces above ground, preserves bone constraints, caps at 32, and expires', () => {
     const system = new RagdollSystem();
 
     const rag = system.spawnFromDeathEvent({
@@ -131,7 +135,7 @@ describe('Client 2D Sword & Ragdoll Physics (Headless)', () => {
     }
     expect(system.getRagdolls()).toHaveLength(0);
 
-    // Cap max simultaneous ragdolls at 48
+    // Cap max simultaneous ragdolls at 32
     for (let i = 0; i < 65; i++) {
       system.spawnFromDeathEvent({
         id: 100 + i,
@@ -145,6 +149,47 @@ describe('Client 2D Sword & Ragdoll Physics (Headless)', () => {
         ttl: 0.25,
       });
     }
-    expect(system.getRagdolls()).toHaveLength(48);
+    expect(system.getRagdolls()).toHaveLength(32);
+  });
+
+  it('SwordPhysicsSystem cancels active swing on cancelSwing() or dash, and RagdollSystem stays finite under NaN/huge inputs', () => {
+    const physics = new SwordPhysicsSystem();
+    const def = makeDefender('def_dash', 2);
+    physics.triggerSwing(def.id, 0, 150, 2, 2.6);
+    expect(physics.getSwordPose(def.id)?.activeSwing).toBe(true);
+
+    physics.cancelSwing(def.id);
+    expect(physics.getSwordPose(def.id)?.activeSwing).toBe(false);
+    expect(physics.getSwordPose(def.id)?.trail).toHaveLength(0);
+
+    // Active swing also cancels immediately inside step() when def.dashTimer > 0
+    physics.triggerSwing(def.id, 0, 150, 2, 2.6);
+    physics.step([def], 1 / 60);
+    expect(physics.getSwordPose(def.id)?.activeSwing).toBe(true);
+    def.dashTimer = 0.15;
+    physics.step([def], 1 / 60);
+    expect(physics.getSwordPose(def.id)?.activeSwing).toBe(false);
+    expect(physics.getSwordPose(def.id)?.trail).toHaveLength(0);
+
+    // NaN / extreme impulse and dt resilience in RagdollSystem
+    const system = new RagdollSystem();
+    const rag = system.spawnFromDeathEvent({
+      id: 999,
+      kind: 'ZOMBIE_DEATH',
+      x: 12,
+      y: 12,
+      impulseX: Number.NaN,
+      impulseY: 99999,
+      frenzied: true,
+      cause: 'EXPLOSION',
+      ttl: 0.25,
+    });
+    system.step(Number.NaN);
+    system.step(5.0);
+    for (const n of rag.nodes) {
+      expect(Number.isFinite(n.x)).toBe(true);
+      expect(Number.isFinite(n.y)).toBe(true);
+      expect(Number.isFinite(n.z)).toBe(true);
+    }
   });
 });

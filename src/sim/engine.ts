@@ -9,6 +9,7 @@ import {
   DASH_DISTANCE,
   DASH_DURATION,
   DASH_IFRAMES,
+  DASH_INPUT_BUFFER,
   DEFENDER_MAX_HP,
   DEFENDER_RADIUS,
   DEFENDER_RESPAWN_TIME,
@@ -44,6 +45,7 @@ import {
   KEEP_SIZE,
   PREP_DURATION,
   SIEGE_DURATION,
+  SWING_INPUT_BUFFER,
   SWORD_TIERS,
   TOTAL_WAVES,
   ZOMBIE_BASE_DAMAGE,
@@ -71,6 +73,7 @@ import {
   dist,
   distSq,
   resolveStaticCollisions,
+  resolveZombiePairwiseSeparation,
   stepZombiePathingAndCombat,
 } from './pathing.js';
 
@@ -213,6 +216,10 @@ export function addDefender(state: MatchState, id: string, name: string): Defend
     aimAngle: 0,
     manualAttack: false,
     swingRequested: false,
+    swingBufferTimer: 0,
+    dashBufferTimer: 0,
+    bufferedSwingAimAngle: null,
+    bufferedSwingManualAim: false,
     attackCooldown: 0,
     dashCooldown: 0,
     dashTimer: 0,
@@ -432,9 +439,39 @@ function awardKillScrap(state: MatchState, killerId: string): void {
   }
 }
 
+function executeDash(def: DefenderState): void {
+  // Independent dash intent: uses current move direction (or facing) without clearing moveX/moveY.
+  const moveLen = Math.hypot(def.moveX, def.moveY);
+  if (moveLen > 0.01) {
+    def.dashDirX = def.moveX / moveLen;
+    def.dashDirY = def.moveY / moveLen;
+  } else {
+    def.dashDirX = Math.cos(def.facingAngle);
+    def.dashDirY = Math.sin(def.facingAngle);
+  }
+  def.dashTimer = DASH_DURATION;
+  def.invulnTimer = Math.max(def.invulnTimer, DASH_IFRAMES);
+  def.dashCooldown = DASH_COOLDOWN;
+  def.dashBufferTimer = 0;
+  // Dash cancels swing recovery immediately so players can dodge out of melee recovery.
+  def.attackCooldown = 0;
+}
+
 function damageDefender(state: MatchState, defender: DefenderState, damage: number): void {
   if (defender.downed || defender.invulnTimer > 0) return;
-  defender.hp = Math.max(0, defender.hp - damage);
+  if (!Number.isFinite(damage) || damage <= 0) return;
+  const applied = Math.min(defender.hp, damage);
+  defender.hp = Math.max(0, defender.hp - applied);
+  pushEvent(state, {
+    kind: 'DAMAGE',
+    targetId: defender.id,
+    targetKind: 'DEFENDER',
+    x: defender.x,
+    y: defender.y,
+    amount: Math.round(applied),
+    crit: false,
+    ttl: 0.2,
+  });
   if (defender.hp <= 0) {
     defender.downed = true;
     defender.respawnTimer = DEFENDER_RESPAWN_TIME;
@@ -447,14 +484,19 @@ function damageDefender(state: MatchState, defender: DefenderState, damage: numb
     defender.vx = 0;
     defender.vy = 0;
     defender.swingRequested = false;
+    defender.swingBufferTimer = 0;
+    defender.dashBufferTimer = 0;
+    defender.bufferedSwingAimAngle = null;
+    defender.bufferedSwingManualAim = false;
     grantDread(state, DIRECTOR_DREAD_DEFENDER_DOWNED);
   }
 }
 
 function damageKeep(state: MatchState, damage: number): void {
   if (state.keep.hp <= 0) return;
+  if (!Number.isFinite(damage) || damage <= 0) return;
   const applied = Math.min(state.keep.hp, damage);
-  state.keep.hp -= applied;
+  state.keep.hp = Math.max(0, state.keep.hp - applied);
   state.keep.damageAccum += applied;
   while (state.keep.damageAccum >= DIRECTOR_DREAD_KEEP_DAMAGE_STEP) {
     state.keep.damageAccum -= DIRECTOR_DREAD_KEEP_DAMAGE_STEP;
@@ -464,6 +506,7 @@ function damageKeep(state: MatchState, damage: number): void {
 
 function damageDeployableByZombie(state: MatchState, deployable: DeployableState, damage: number): void {
   if (deployable.hp <= 0) return;
+  if (!Number.isFinite(damage) || damage <= 0) return;
   deployable.hp -= damage;
   if (deployable.hp <= 0) {
     deployable.hp = 0;
@@ -508,6 +551,16 @@ function detonateBarrelChain(state: MatchState, initialBarrel: DeployableState):
       const d = Math.hypot(dx, dy);
       if (d <= radius + z.radius) {
         z.hp -= damage;
+        pushEvent(state, {
+          kind: 'DAMAGE',
+          targetId: z.id,
+          targetKind: 'ZOMBIE',
+          x: z.x,
+          y: z.y,
+          amount: Math.round(damage),
+          crit: true,
+          ttl: 0.2,
+        });
         if (z.hp <= 0) {
           z.hp = 0;
           const nx = d > 1e-5 ? dx / d : 1;
@@ -600,7 +653,18 @@ function performSwordSwing(state: MatchState, defender: DefenderState, swingAngl
   const hitsToApply = Number.isFinite(spec.maxHits) ? candidates.slice(0, spec.maxHits) : candidates;
 
   for (const { zombie } of hitsToApply) {
+    if (zombie.hp <= 0) continue;
     zombie.hp -= spec.damage;
+    pushEvent(state, {
+      kind: 'DAMAGE',
+      targetId: zombie.id,
+      targetKind: 'ZOMBIE',
+      x: zombie.x,
+      y: zombie.y,
+      amount: Math.round(spec.damage),
+      crit: spec.tier === 3,
+      ttl: 0.2,
+    });
 
     // Knockback away from defender
     const dx = zombie.x - defender.x;
@@ -733,13 +797,20 @@ function step2ProcessCommands(state: MatchState): void {
       const def = state.defenders.find((d) => d.id === cmd.actorId);
       if (!def || def.downed) continue;
 
-      // Independent per-tick swing intent: NEVER overwrites or zeroes moveX/moveY/vx/vy.
+      // Independent per-tick swing intent + 140ms input buffer: NEVER modifies moveX/moveY/vx/vy.
       def.swingRequested = true;
+      def.swingBufferTimer = SWING_INPUT_BUFFER;
       if (cmd.manualAim !== undefined) {
         def.manualAim = Boolean(cmd.manualAim);
+        def.bufferedSwingManualAim = Boolean(cmd.manualAim);
+      } else {
+        def.bufferedSwingManualAim = false;
       }
       if (cmd.aimAngle !== undefined && Number.isFinite(cmd.aimAngle)) {
         def.aimAngle = cmd.aimAngle;
+        def.bufferedSwingAimAngle = cmd.aimAngle;
+      } else {
+        def.bufferedSwingAimAngle = null;
       }
       continue;
     }
@@ -765,25 +836,22 @@ function step2ProcessCommands(state: MatchState): void {
         def.aimAngle = cmd.aimAngle;
       }
       def.manualAttack = Boolean(cmd.manualAttack);
+      if (def.manualAttack) {
+        def.swingBufferTimer = Math.max(def.swingBufferTimer, SWING_INPUT_BUFFER);
+      }
       continue;
     }
 
     if (cmd.type === 'DASH' || cmd.type === 'DEF_DASH') {
       const def = state.defenders.find((d) => d.id === cmd.actorId);
-      if (!def || def.downed || def.dashCooldown > 0 || def.dashTimer > 0) continue;
+      if (!def || def.downed) continue;
 
-      // Independent dash intent: uses current move direction (or facing) without clearing moveX/moveY.
-      const moveLen = Math.hypot(def.moveX, def.moveY);
-      if (moveLen > 0.01) {
-        def.dashDirX = def.moveX / moveLen;
-        def.dashDirY = def.moveY / moveLen;
+      if (def.dashCooldown <= 0 && def.dashTimer <= 0) {
+        executeDash(def);
       } else {
-        def.dashDirX = Math.cos(def.facingAngle);
-        def.dashDirY = Math.sin(def.facingAngle);
+        // 140ms dash input buffer so taps pressed just before readiness fire on frame 1
+        def.dashBufferTimer = DASH_INPUT_BUFFER;
       }
-      def.dashTimer = DASH_DURATION;
-      def.invulnTimer = Math.max(def.invulnTimer, DASH_IFRAMES);
-      def.dashCooldown = DASH_COOLDOWN;
       continue;
     }
 
@@ -969,6 +1037,13 @@ function step4Defenders(state: MatchState, dt: number): void {
     if (def.attackCooldown > 0) def.attackCooldown = Math.max(0, def.attackCooldown - dt);
     if (def.dashCooldown > 0) def.dashCooldown = Math.max(0, def.dashCooldown - dt);
     if (def.invulnTimer > 0) def.invulnTimer = Math.max(0, def.invulnTimer - dt);
+    if (def.swingBufferTimer > 0) def.swingBufferTimer = Math.max(0, def.swingBufferTimer - dt);
+    if (def.dashBufferTimer > 0) def.dashBufferTimer = Math.max(0, def.dashBufferTimer - dt);
+
+    // Fire buffered dash on exact frame of readiness (cancels swing recovery immediately)
+    if (def.dashBufferTimer > 0 && def.dashCooldown <= 0 && def.dashTimer <= 0) {
+      executeDash(def);
+    }
 
     // Movement or Dash burst (zero acceleration ramp, zero deceleration friction, never frozen by swings)
     const pos = { x: def.x, y: def.y };
@@ -1005,36 +1080,59 @@ function step4Defenders(state: MatchState, dt: number): void {
     }
 
     resolveStaticCollisions(pos, def.radius, state.deployables);
-    def.x = pos.x;
-    def.y = pos.y;
+    def.x = Number.isFinite(pos.x) ? pos.x : def.x;
+    def.y = Number.isFinite(pos.y) ? pos.y : def.y;
 
     // Auto-attack swings automatically when any living zombie is in active sword reach (even while moving).
-    // Independent DEF_SWING / manualAttack triggers swing without affecting movement velocity.
-    const swingIntent = def.swingRequested || def.manualAttack;
+    // Independent DEF_SWING / swingBufferTimer / manualAttack triggers swing without affecting movement.
+    const swingIntent = def.swingRequested || def.swingBufferTimer > 0 || def.manualAttack;
     def.swingRequested = false;
 
     if (def.attackCooldown <= 0) {
       const spec = SWORD_TIERS[def.swordTier];
-      let nearestZombie: ZombieState | null = null;
-      let nearestDist = Number.POSITIVE_INFINITY;
+      let nearestInReach: ZombieState | null = null;
+      let nearestInReachDist = Number.POSITIVE_INFINITY;
+      let nearestKiteTarget: ZombieState | null = null;
+      let nearestKiteDist = Number.POSITIVE_INFINITY;
+      const kiteRange = spec.reach * 1.8;
 
       for (const z of state.zombies) {
         if (z.hp <= 0) continue;
         const d = dist(def.x, def.y, z.x, z.y);
-        if (d <= spec.reach + z.radius && d < nearestDist) {
-          nearestDist = d;
-          nearestZombie = z;
+        if (d <= spec.reach + z.radius && d < nearestInReachDist) {
+          nearestInReachDist = d;
+          nearestInReach = z;
+        }
+        if (d <= kiteRange + z.radius && d < nearestKiteDist) {
+          nearestKiteDist = d;
+          nearestKiteTarget = z;
         }
       }
 
-      if (nearestZombie) {
-        const swingAngle = def.manualAim
-          ? def.aimAngle
-          : Math.atan2(nearestZombie.y - def.y, nearestZombie.x - def.x);
+      if (nearestInReach) {
+        const useManual = def.manualAim || def.bufferedSwingManualAim;
+        const swingAngle = useManual
+          ? def.bufferedSwingAimAngle ?? def.aimAngle
+          : Math.atan2(nearestInReach.y - def.y, nearestInReach.x - def.x);
         performSwordSwing(state, def, swingAngle);
+        def.swingBufferTimer = 0;
+        def.bufferedSwingAimAngle = null;
+        def.bufferedSwingManualAim = false;
       } else if (swingIntent) {
-        const swingAngle = def.manualAim ? def.aimAngle : def.facingAngle;
+        const useManual = def.manualAim || def.bufferedSwingManualAim;
+        let swingAngle: number;
+        if (useManual) {
+          swingAngle = def.bufferedSwingAimAngle ?? def.aimAngle;
+        } else if (nearestKiteTarget) {
+          // Mobile aim-while-kiting: auto-snap manual swing toward nearest enemy within 1.8x reach
+          swingAngle = Math.atan2(nearestKiteTarget.y - def.y, nearestKiteTarget.x - def.x);
+        } else {
+          swingAngle = def.facingAngle;
+        }
         performSwordSwing(state, def, swingAngle);
+        def.swingBufferTimer = 0;
+        def.bufferedSwingAimAngle = null;
+        def.bufferedSwingManualAim = false;
       }
     }
   }
@@ -1078,6 +1176,16 @@ function step5Deployables(state: MatchState, dt: number): void {
       dep.fireCooldown = turretCfg.fireInterval;
       nearest.hp -= turretCfg.damage;
       pushEvent(state, {
+        kind: 'DAMAGE',
+        targetId: nearest.id,
+        targetKind: 'ZOMBIE',
+        x: nearest.x,
+        y: nearest.y,
+        amount: Math.round(turretCfg.damage),
+        crit: false,
+        ttl: 0.2,
+      });
+      pushEvent(state, {
         kind: 'TRACER',
         fromX: dep.x,
         fromY: dep.y,
@@ -1120,6 +1228,7 @@ function step6Zombies(state: MatchState, dt: number): void {
     if (z.hp <= 0) continue;
     stepZombiePathingAndCombat(state, z, dt, callbacks);
   }
+  resolveZombiePairwiseSeparation(state);
 }
 
 /** Step 7: Cleanup dead entities/events & resolve Wave transitions / Win conditions. */
@@ -1169,18 +1278,44 @@ function step7CleanupAndEndConditions(state: MatchState, dt: number): void {
  */
 export function stepMatch(state: MatchState, dt: number = FIXED_DT): void {
   if (state.phase === 'ENDED') return;
+  if (!Number.isFinite(dt) || dt <= 0) return;
+  const safeDt = Math.min(dt, 0.1);
 
-  step1ClockDreadAndDirectorAi(state, dt);
+  step1ClockDreadAndDirectorAi(state, safeDt);
   step2ProcessCommands(state);
-  step3TelegraphsAndFrenzy(state, dt);
-  step4Defenders(state, dt);
-  step5Deployables(state, dt);
-  step6Zombies(state, dt);
-  step7CleanupAndEndConditions(state, dt);
+  step3TelegraphsAndFrenzy(state, safeDt);
+  step4Defenders(state, safeDt);
+  step5Deployables(state, safeDt);
+  step6Zombies(state, safeDt);
+  step7CleanupAndEndConditions(state, safeDt);
 }
 
 /** Build a JSON-serializable snapshot of MatchState for 10 Hz WebSocket broadcast. */
 export function toMatchSnapshot(state: MatchState): MatchSnapshot {
   const { commandQueue: _discard, ...snapshot } = state;
   return snapshot;
+}
+
+/** Fast shallow-struct clone of MatchSnapshot for zero-aliasing local ticks (avoids structuredClone cost). */
+export function cloneMatchSnapshot(state: MatchState): MatchSnapshot {
+  return {
+    roomCode: state.roomCode,
+    tick: state.tick,
+    time: state.time,
+    wave: state.wave,
+    phase: state.phase,
+    phaseTimer: state.phaseTimer,
+    winner: state.winner,
+    keep: { ...state.keep },
+    defenders: state.defenders.map((d) => ({ ...d })),
+    zombies: state.zombies.map((z) => ({ ...z })),
+    deployables: state.deployables.map((dep) => ({ ...dep })),
+    telegraphs: state.telegraphs.map((tel) => ({ ...tel })),
+    frenzyZones: state.frenzyZones.map((zone) => ({ ...zone })),
+    director: { ...state.director },
+    events: state.events.map((ev) => ({ ...ev })),
+    nextEntityId: state.nextEntityId,
+    nextEventId: state.nextEventId,
+    rngState: state.rngState,
+  };
 }
