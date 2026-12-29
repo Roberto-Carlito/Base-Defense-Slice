@@ -503,11 +503,25 @@ function detonateBarrelChain(state: MatchState, initialBarrel: DeployableState):
     // Damage zombies in 2.5-tile blast radius
     for (const z of state.zombies) {
       if (z.hp <= 0) continue;
-      const d = dist(barrel.x, barrel.y, z.x, z.y);
+      const dx = z.x - barrel.x;
+      const dy = z.y - barrel.y;
+      const d = Math.hypot(dx, dy);
       if (d <= radius + z.radius) {
         z.hp -= damage;
         if (z.hp <= 0) {
           z.hp = 0;
+          const nx = d > 1e-5 ? dx / d : 1;
+          const ny = d > 1e-5 ? dy / d : 0;
+          pushEvent(state, {
+            kind: 'ZOMBIE_DEATH',
+            x: z.x,
+            y: z.y,
+            impulseX: nx * 12.0,
+            impulseY: ny * 12.0,
+            frenzied: z.frenzied,
+            cause: 'EXPLOSION',
+            ttl: 0.25,
+          });
           awardKillScrap(state, barrel.ownerId);
         }
       }
@@ -555,6 +569,7 @@ function performSwordSwing(state: MatchState, defender: DefenderState, swingAngl
 
   pushEvent(state, {
     kind: 'SLASH',
+    actorId: defender.id,
     x: defender.x,
     y: defender.y,
     angle: swingAngle,
@@ -612,6 +627,17 @@ function performSwordSwing(state: MatchState, defender: DefenderState, swingAngl
 
     if (zombie.hp <= 0) {
       zombie.hp = 0;
+      const impulseMag = spec.tier === 3 ? 10.5 : spec.tier === 2 ? 7.5 : 5.5;
+      pushEvent(state, {
+        kind: 'ZOMBIE_DEATH',
+        x: zombie.x,
+        y: zombie.y,
+        impulseX: nx * impulseMag,
+        impulseY: ny * impulseMag,
+        frenzied: zombie.frenzied,
+        cause: 'SWORD',
+        ttl: 0.25,
+      });
       awardKillScrap(state, defender.id);
     }
   }
@@ -1061,6 +1087,21 @@ function step5Deployables(state: MatchState, dt: number): void {
       });
       if (nearest.hp <= 0) {
         nearest.hp = 0;
+        const dx = nearest.x - dep.x;
+        const dy = nearest.y - dep.y;
+        const d = Math.hypot(dx, dy);
+        const nx = d > 1e-5 ? dx / d : Math.cos(dep.aimAngle);
+        const ny = d > 1e-5 ? dy / d : Math.sin(dep.aimAngle);
+        pushEvent(state, {
+          kind: 'ZOMBIE_DEATH',
+          x: nearest.x,
+          y: nearest.y,
+          impulseX: nx * 4.5,
+          impulseY: ny * 4.5,
+          frenzied: nearest.frenzied,
+          cause: 'TURRET',
+          ttl: 0.25,
+        });
         awardKillScrap(state, dep.ownerId);
       }
     }

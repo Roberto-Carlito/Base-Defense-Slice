@@ -24,6 +24,9 @@ import {
   type ZombieState,
 } from '../shared/contracts.js';
 import { validateBuildPlacement, validateDirectorCast } from '../sim/engine.js';
+import { RagdollSystem, type ZombieRagdoll } from './ragdoll.js';
+import { createSpriteAtlas, type SpriteAtlas } from './sprites.js';
+import { SwordPhysicsSystem } from './swordPhysics.js';
 
 export interface RenderOverlayState {
   localEntityId: string | null;
@@ -70,6 +73,13 @@ export class GameRenderer {
   private rafId: number | null = null;
   private getOverlay: () => RenderOverlayState;
 
+  private atlas: SpriteAtlas;
+  private swordPhysics = new SwordPhysicsSystem();
+  private ragdolls = new RagdollSystem();
+  private seenEventIds = new Set<number>();
+  private lastSeenTick = -1;
+  private lastFrameAt = 0;
+
   constructor(canvas: HTMLCanvasElement, getOverlay: () => RenderOverlayState) {
     this.canvas = canvas;
     const ctx = canvas.getContext('2d');
@@ -78,11 +88,19 @@ export class GameRenderer {
     }
     this.ctx = ctx;
     this.getOverlay = getOverlay;
+    this.atlas = createSpriteAtlas();
   }
 
   public pushSnapshot(snapshot: MatchSnapshot): void {
     const now = performance.now();
-    if (this.currSnapshot) {
+
+    // Detect match restart and clear transient ragdoll/sword state
+    if (this.lastSeenTick !== -1 && snapshot.tick < this.lastSeenTick) {
+      this.ragdolls.clear();
+      this.swordPhysics.clear();
+      this.seenEventIds.clear();
+      this.prevSnapshot = snapshot;
+    } else if (this.currSnapshot) {
       const dt = now - this.snapshotReceivedAt;
       if (dt > 20 && dt < 500) {
         this.snapshotIntervalMs = lerp(this.snapshotIntervalMs, dt, 0.25);
@@ -91,8 +109,29 @@ export class GameRenderer {
     } else {
       this.prevSnapshot = snapshot;
     }
+
+    this.lastSeenTick = snapshot.tick;
     this.currSnapshot = snapshot;
     this.snapshotReceivedAt = now;
+
+    // Trigger visual physics from newly arrived simulation events (deduplicated by event ID)
+    for (const ev of snapshot.events) {
+      if (this.seenEventIds.has(ev.id)) continue;
+      this.seenEventIds.add(ev.id);
+
+      if (ev.kind === 'SLASH') {
+        this.swordPhysics.triggerSwing(ev.actorId, ev.angle, ev.coneDeg, ev.tier, ev.reach);
+      } else if (ev.kind === 'ZOMBIE_DEATH') {
+        this.ragdolls.spawnFromDeathEvent(ev);
+      }
+    }
+
+    if (this.seenEventIds.size > 500) {
+      const liveIds = new Set(snapshot.events.map((e) => e.id));
+      for (const id of this.seenEventIds) {
+        if (!liveIds.has(id)) this.seenEventIds.delete(id);
+      }
+    }
   }
 
   public setZoom(nextZoom: number): number {
@@ -218,6 +257,15 @@ export class GameRenderer {
       return { ...z, x: p.x, y: p.y };
     });
 
+    const frameDt =
+      this.lastFrameAt === 0 ? 1 / 60 : clamp((now - this.lastFrameAt) / 1000, 0.001, 0.05);
+    this.lastFrameAt = now;
+
+    // Step visual 2D sword spring physics & articulated zombie ragdolls
+    this.swordPhysics.step(interpDefenders, frameDt);
+    this.swordPhysics.prune(new Set(interpDefenders.map((d) => d.id)));
+    this.ragdolls.step(frameDt);
+
     // Camera locks tightly to local hero (Director pans manually)
     if (overlay.localRole === 'DEFENDER' && overlay.localEntityId) {
       const localHero = interpDefenders.find((d) => d.id === overlay.localEntityId);
@@ -235,6 +283,7 @@ export class GameRenderer {
     const scale = TILE_SIZE * this.zoom;
 
     ctx.save();
+    ctx.imageSmoothingEnabled = false;
     ctx.translate(width * 0.5 - this.camX * scale, height * 0.5 - this.camY * scale);
     ctx.scale(scale, scale);
 
@@ -253,7 +302,10 @@ export class GameRenderer {
     // 4. Build / Director placement preview (ground layer)
     this.drawPlacementPreview(ctx, snap, overlay);
 
-    // 5. Y-sorted 3/4 extruded entities
+    // 4b. Ground-layer ragdoll shadows & pixel impact droplets
+    this.drawRagdollGroundEffects(ctx);
+
+    // 5. Y-sorted 3/4 entities + pixel sprites + fallen articulated ragdolls
     const drawList: DrawItem[] = [];
 
     // Keep (sorted by bottom wall y = KEEP_MIN_Y + KEEP_SIZE)
@@ -270,6 +322,14 @@ export class GameRenderer {
       });
     }
 
+    // Fallen articulated zombie ragdolls (sorted behind standing units at same foot line)
+    for (const rag of this.ragdolls.getRagdolls()) {
+      drawList.push({
+        sortY: rag.nodes[2].y + 0.05,
+        draw: (c) => this.drawRagdoll(c, rag),
+      });
+    }
+
     // Defenders
     for (const def of interpDefenders) {
       drawList.push({
@@ -282,7 +342,7 @@ export class GameRenderer {
     for (const z of interpZombies) {
       drawList.push({
         sortY: z.y + z.radius,
-        draw: (c) => this.drawZombie(c, z),
+        draw: (c) => this.drawZombie(c, z, now),
       });
     }
 
@@ -291,7 +351,7 @@ export class GameRenderer {
       item.draw(ctx);
     }
 
-    // 6. Combat VFX (Slashes, Explosions, Turret Tracers)
+    // 6. Combat VFX (Subtle Slash cone, Explosions, Turret Tracers)
     this.drawEvents(ctx, snap);
 
     ctx.restore();
@@ -671,6 +731,113 @@ export class GameRenderer {
     }
   }
 
+  private drawRagdollGroundEffects(ctx: CanvasRenderingContext2D): void {
+    // 1. Soft elliptical ground shadows beneath each ragdoll's pelvis
+    for (const rag of this.ragdolls.getRagdolls()) {
+      const pelvis = rag.nodes[2];
+      const shadowScale = clamp(1 - pelvis.z * 0.25, 0.45, 1.0);
+      ctx.save();
+      ctx.globalAlpha = rag.alpha * 0.32;
+      ctx.fillStyle = '#000000';
+      ctx.beginPath();
+      ctx.ellipse(pelvis.x, pelvis.y + 0.08, 0.46 * shadowScale, 0.22 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 2. Impact pixel droplets popped out on zombie kills
+    for (const p of this.ragdolls.getParticles()) {
+      const alpha = clamp(1 - p.age / p.maxAge, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - p.size * 0.5, p.y - p.z * 0.55 - p.size * 0.5, p.size, p.size);
+      ctx.restore();
+    }
+  }
+
+  private drawRagdoll(ctx: CanvasRenderingContext2D, rag: ZombieRagdoll): void {
+    const sprites = rag.frenzied ? this.atlas.zombieFrenzied : this.atlas.zombieNormal;
+    const [head, neck, pelvis, leftHand, rightHand, feet] = rag.nodes;
+
+    const lift = 0.55;
+    const drawPart = (
+      img: HTMLCanvasElement,
+      x: number,
+      y: number,
+      angle: number,
+      w: number,
+      h: number,
+    ): void => {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      ctx.drawImage(img, -w * 0.5, -h * 0.5, w, h);
+      ctx.restore();
+    };
+
+    ctx.save();
+    ctx.globalAlpha = rag.alpha;
+    ctx.imageSmoothingEnabled = false;
+
+    // Leg (pelvis -> feet)
+    const legAngle = Math.atan2(feet.y - pelvis.y, feet.x - pelvis.x) - Math.PI * 0.5;
+    drawPart(
+      sprites.leg,
+      (pelvis.x + feet.x) * 0.5,
+      (pelvis.y + feet.y) * 0.5 - ((pelvis.z + feet.z) * 0.5) * lift,
+      legAngle,
+      0.32,
+      0.32,
+    );
+
+    // Left arm (neck -> leftHand)
+    const laAngle = Math.atan2(leftHand.y - neck.y, leftHand.x - neck.x);
+    drawPart(
+      sprites.arm,
+      (neck.x + leftHand.x) * 0.5,
+      (neck.y + leftHand.y) * 0.5 - ((neck.z + leftHand.z) * 0.5) * lift,
+      laAngle,
+      0.38,
+      0.22,
+    );
+
+    // Torso (neck -> pelvis)
+    const torsoAngle = Math.atan2(pelvis.y - neck.y, pelvis.x - neck.x) - Math.PI * 0.5;
+    drawPart(
+      sprites.torso,
+      (neck.x + pelvis.x) * 0.5,
+      (neck.y + pelvis.y) * 0.5 - ((neck.z + pelvis.z) * 0.5) * lift,
+      torsoAngle,
+      0.5,
+      0.38,
+    );
+
+    // Right arm (neck -> rightHand)
+    const raAngle = Math.atan2(rightHand.y - neck.y, rightHand.x - neck.x);
+    drawPart(
+      sprites.arm,
+      (neck.x + rightHand.x) * 0.5,
+      (neck.y + rightHand.y) * 0.5 - ((neck.z + rightHand.z) * 0.5) * lift,
+      raAngle,
+      0.38,
+      0.22,
+    );
+
+    // Head (drawn on top, oriented along neck -> head)
+    const headAngle = Math.atan2(head.y - neck.y, head.x - neck.x) + Math.PI * 0.5;
+    drawPart(
+      sprites.head,
+      head.x,
+      head.y - head.z * lift,
+      headAngle,
+      0.72,
+      0.6,
+    );
+
+    ctx.restore();
+  }
+
   private drawDefender(
     ctx: CanvasRenderingContext2D,
     def: DefenderState,
@@ -678,46 +845,96 @@ export class GameRenderer {
     now: number,
   ): void {
     const r = def.radius;
-    const height = def.downed ? 0.15 : 0.65;
-    const invulnFlash = def.invulnTimer > 0 && Math.floor(now / 40) % 2 === 0;
-
-    const topColor = def.downed
-      ? '#64748b'
-      : invulnFlash
-        ? '#e0f2fe'
-        : isLocal
-          ? '#38bdf8'
-          : '#34d399';
-    const frontColor = def.downed
-      ? '#334155'
-      : isLocal
-        ? '#0284c7'
-        : '#059669';
+    const speed = Math.hypot(def.vx, def.vy);
+    const moving = speed > 0.35;
+    const invulnFlash = def.invulnTimer > 0 && Math.floor(now / 45) % 2 === 0;
+    const spriteSet = isLocal ? this.atlas.localDefender : this.atlas.allyDefender;
+    const flipX = Math.cos(def.facingAngle) < -0.15;
 
     // Ground shadow
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
     ctx.beginPath();
-    ctx.ellipse(def.x, def.y + 0.08, r * 1.1, r * 0.8, 0, 0, Math.PI * 2);
+    ctx.ellipse(def.x, def.y + 0.08, r * 1.15, r * 0.65, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Extruded defender body
-    this.drawExtrudedBox(ctx, def.x - r, def.y - r, r * 2, r * 2, height, topColor, frontColor, '#f8fafc');
+    const spriteW = 1.28;
+    const spriteH = 1.6;
+    const swordPose = this.swordPhysics.getSwordPose(def.id);
+    const bobY = def.downed ? 0 : swordPose ? swordPose.bobY : Math.sin(now * 0.005) * 0.03;
+
+    // Choose animation frame
+    let frame: HTMLCanvasElement;
+    if (def.downed) {
+      frame = spriteSet.downed;
+    } else if (moving) {
+      const idx = Math.floor(now / 110) % spriteSet.walk.length;
+      frame = spriteSet.walk[idx];
+    } else {
+      const idx = Math.floor(now / 420) % spriteSet.idle.length;
+      frame = spriteSet.idle[idx];
+    }
+
+    // Draw Guardian Tales chibi knight sprite anchored at feet (def.x, def.y + 0.14)
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.translate(def.x, def.y + 0.14 + bobY);
+    if (flipX) {
+      ctx.scale(-1, 1);
+    }
+    if (invulnFlash) {
+      ctx.globalAlpha = 0.65;
+    }
+    ctx.drawImage(frame, -spriteW * 0.5, -spriteH + 0.06, spriteW, spriteH);
+    ctx.restore();
 
     if (!def.downed) {
-      // Sword blade visual scaled by Sword Tier (T1 / T2 / T3)
-      const bladeLen = def.swordTier === 3 ? 1.05 : def.swordTier === 2 ? 0.82 : 0.62;
-      const bladeWidth = def.swordTier === 3 ? 0.2 : def.swordTier === 2 ? 0.15 : 0.11;
-      const bladeColor = def.swordTier === 3 ? '#fb923c' : def.swordTier === 2 ? '#facc15' : '#e2e8f0';
+      const activeAngle = swordPose ? swordPose.angle : def.facingAngle;
+      const recoil = swordPose ? swordPose.recoil : 0;
+
+      // Tapered blade smear trail during physics sword swings
+      if (swordPose && swordPose.trail.length >= 2) {
+        const trailColor =
+          def.swordTier === 3
+            ? [255, 110, 82]
+            : def.swordTier === 2
+              ? [250, 214, 90]
+              : [236, 244, 255];
+        for (let i = 0; i < swordPose.trail.length - 1; i++) {
+          const p0 = swordPose.trail[i];
+          const p1 = swordPose.trail[i + 1];
+          const widthBase = def.swordTier === 3 ? 0.34 : def.swordTier === 2 ? 0.24 : 0.16;
+          ctx.save();
+          ctx.strokeStyle = `rgba(${trailColor[0]}, ${trailColor[1]}, ${trailColor[2]}, ${p0.alpha * 0.72})`;
+          ctx.lineWidth = widthBase * p0.alpha;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // Physics-driven tiered pixel sword rotated around grip pivot
+      const sword = this.atlas.swords[def.swordTier];
+      const worldPerPx = sword.worldLength / Math.max(1, sword.width - sword.pivotX);
+      const drawW = sword.width * worldPerPx;
+      const drawH = sword.height * worldPerPx;
+      const pivotWorldX = sword.pivotX * worldPerPx;
+      const pivotWorldY = sword.pivotY * worldPerPx;
+
+      const handOffsetX = Math.cos(activeAngle) * (0.28 - recoil);
+      const handOffsetY = Math.sin(activeAngle) * (0.28 - recoil);
 
       ctx.save();
-      ctx.translate(def.x, def.y - height * 0.7);
-      ctx.rotate(def.facingAngle);
-      ctx.fillStyle = bladeColor;
-      ctx.fillRect(r * 0.7, -bladeWidth * 0.5, bladeLen, bladeWidth);
+      ctx.imageSmoothingEnabled = false;
+      ctx.translate(def.x + handOffsetX, def.y - 0.38 + bobY + handOffsetY);
+      ctx.rotate(activeAngle);
+      ctx.drawImage(sword.canvas, -pivotWorldX, -pivotWorldY, drawW, drawH);
       ctx.restore();
 
       // HP bar
-      this.drawWorldBar(ctx, def.x - 0.55, def.y - height - 0.68, 1.1, 0.15, def.hp / def.maxHp, '#22c55e');
+      this.drawWorldBar(ctx, def.x - 0.55, def.y - 1.72, 1.1, 0.15, def.hp / def.maxHp, '#22c55e');
     } else {
       // Downed revive progress ring
       ctx.save();
@@ -739,7 +956,7 @@ export class GameRenderer {
       ctx.fillStyle = '#fca5a5';
       ctx.font = 'bold 0.38px ui-sans-serif, system-ui, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText(`DOWN ${def.respawnTimer.toFixed(1)}s`, def.x, def.y - 0.75);
+      ctx.fillText(`DOWN ${def.respawnTimer.toFixed(1)}s`, def.x, def.y - 0.9);
       ctx.restore();
     }
 
@@ -747,51 +964,71 @@ export class GameRenderer {
     ctx.fillStyle = def.connected ? '#e2e8f0' : '#94a3b8';
     ctx.font = '600 0.34px ui-sans-serif, system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(def.connected ? def.name : `${def.name} (DC)`, def.x, def.y - height - 0.85);
+    ctx.fillText(def.connected ? def.name : `${def.name} (DC)`, def.x, def.y - (def.downed ? 1.25 : 1.9));
   }
 
-  private drawZombie(ctx: CanvasRenderingContext2D, z: ZombieState): void {
+  private drawZombie(ctx: CanvasRenderingContext2D, z: ZombieState, now: number): void {
     const r = z.radius;
-    const height = 0.55;
     const staggered = z.staggerTimer > 0;
-    const topColor = staggered ? '#fef08a' : z.frenzied ? '#e11d48' : '#84cc16';
-    const frontColor = staggered ? '#ca8a04' : z.frenzied ? '#881337' : '#4d7c0f';
+    const spriteSet = z.frenzied ? this.atlas.zombieFrenzied : this.atlas.zombieNormal;
+    const frameIdx = Math.floor(now / 220 + z.x * 2) % spriteSet.walk.length;
+    const frame = spriteSet.walk[Math.abs(frameIdx)];
+    const flipX = Math.cos(z.facingAngle) < -0.15;
+    const shakeX = staggered ? Math.sin(now * 0.08) * 0.06 : 0;
 
     // Ground shadow
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.34)';
     ctx.beginPath();
-    ctx.ellipse(z.x, z.y + 0.06, r * 1.05, r * 0.75, 0, 0, Math.PI * 2);
+    ctx.ellipse(z.x, z.y + 0.07, r * 1.1, r * 0.62, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Extruded zombie body
-    this.drawExtrudedBox(
-      ctx,
-      z.x - r,
-      z.y - r,
-      r * 2,
-      r * 2,
-      height,
-      topColor,
-      frontColor,
-      z.frenzied ? '#fda4af' : '#1a2e05',
-    );
+    // Frenzied subtle aura ring at feet
+    if (z.frenzied) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(244, 114, 182, 0.6)';
+      ctx.lineWidth = 0.06;
+      ctx.beginPath();
+      ctx.ellipse(z.x, z.y + 0.06, r * 1.25, r * 0.72, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const spriteW = 1.12;
+    const spriteH = 1.44;
+    const shambleTilt = staggered ? -0.18 : Math.sin(now * 0.008 + z.y) * 0.06;
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.translate(z.x + shakeX, z.y + 0.14);
+    ctx.rotate(shambleTilt);
+    if (flipX) {
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(frame, -spriteW * 0.5, -spriteH + 0.06, spriteW, spriteH);
+    if (staggered) {
+      ctx.globalAlpha = 0.45;
+      ctx.fillStyle = '#fef08a';
+      ctx.fillRect(-spriteW * 0.32, -spriteH * 0.85, spriteW * 0.64, spriteH * 0.78);
+    }
+    ctx.restore();
 
     if (z.hp < z.maxHp) {
-      this.drawWorldBar(ctx, z.x - 0.45, z.y - height - 0.55, 0.9, 0.12, z.hp / z.maxHp, '#ef4444');
+      this.drawWorldBar(ctx, z.x - 0.45, z.y - 1.52, 0.9, 0.12, z.hp / z.maxHp, '#ef4444');
     }
   }
 
   private drawEvents(ctx: CanvasRenderingContext2D, snap: MatchSnapshot): void {
     for (const ev of snap.events) {
       if (ev.kind === 'SLASH') {
+        // Subtle cone highlight so the physics-driven pixel sword & smear trail take center stage
         const halfRad = ((ev.coneDeg * Math.PI) / 180) * 0.5;
         const alpha = clamp(ev.ttl / 0.18, 0, 1);
         const color =
           ev.tier === 3
-            ? `rgba(251, 146, 60, ${0.42 * alpha})`
+            ? `rgba(251, 146, 60, ${0.22 * alpha})`
             : ev.tier === 2
-              ? `rgba(250, 204, 21, ${0.38 * alpha})`
-              : `rgba(226, 232, 240, ${0.35 * alpha})`;
+              ? `rgba(250, 204, 21, ${0.19 * alpha})`
+              : `rgba(226, 232, 240, ${0.16 * alpha})`;
 
         ctx.save();
         ctx.fillStyle = color;

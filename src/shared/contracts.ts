@@ -322,6 +322,7 @@ export type SimEvent =
   | {
       id: number;
       kind: 'SLASH';
+      actorId: string;
       x: number;
       y: number;
       angle: number;
@@ -345,6 +346,17 @@ export type SimEvent =
       fromY: number;
       toX: number;
       toY: number;
+      ttl: number;
+    }
+  | {
+      id: number;
+      kind: 'ZOMBIE_DEATH';
+      x: number;
+      y: number;
+      impulseX: number;
+      impulseY: number;
+      frenzied: boolean;
+      cause: 'SWORD' | 'EXPLOSION' | 'TURRET';
       ttl: number;
     };
 

@@ -532,4 +532,87 @@ describe('Greybox Vertical Slice Simulation Engine', () => {
     }
     expect(sawHordeInWave2).toBe(true);
   });
+
+  it('emits SLASH.actorId and ZOMBIE_DEATH with directional impulse on sword, explosion, and turret kills', () => {
+    // 1. Sword kill
+    const swordState = createMatch({ seed: 501 });
+    const hero = addDefender(swordState, 'def_hero', 'Knight');
+    swordState.phase = 'SIEGE';
+    swordState.director.mode = 'HUMAN';
+    hero.x = 12;
+    hero.y = 16;
+    const zSword = makeZombie('z_sw', 13.4, 16, 15, 0);
+    swordState.zombies.push(zSword);
+    stepMatch(swordState, FIXED_DT);
+
+    const slashEv = swordState.events.find((e) => e.kind === 'SLASH');
+    expect(slashEv).toBeDefined();
+    if (slashEv?.kind === 'SLASH') {
+      expect(slashEv.actorId).toBe('def_hero');
+    }
+    const swordDeath = swordState.events.find((e) => e.kind === 'ZOMBIE_DEATH');
+    expect(swordDeath).toBeDefined();
+    if (swordDeath?.kind === 'ZOMBIE_DEATH') {
+      expect(swordDeath.cause).toBe('SWORD');
+      expect(swordDeath.impulseX).toBeGreaterThan(0);
+    }
+
+    // 2. Barrel explosion kill
+    const barrelState = createMatch({ seed: 502 });
+    const demo = addDefender(barrelState, 'def_demo', 'Demo');
+    demo.scrap = 100;
+    demo.x = 8.5;
+    demo.y = 16.5;
+    barrelState.phase = 'PREP';
+    enqueueCommand(barrelState, {
+      type: 'BUILD',
+      actorId: demo.id,
+      kind: 'BARREL',
+      tileX: 10,
+      tileY: 16,
+    });
+    stepMatch(barrelState, FIXED_DT);
+    const zBlast = makeZombie('z_bl', 12.0, 16.5, 100, 0);
+    zBlast.speed = 0;
+    barrelState.zombies.push(zBlast);
+    // Manually ignite barrel fuse
+    barrelState.deployables[0].fusing = true;
+    barrelState.deployables[0].fuseTimer = FIXED_DT;
+    stepMatch(barrelState, FIXED_DT);
+
+    const blastDeath = barrelState.events.find((e) => e.kind === 'ZOMBIE_DEATH');
+    expect(blastDeath).toBeDefined();
+    if (blastDeath?.kind === 'ZOMBIE_DEATH') {
+      expect(blastDeath.cause).toBe('EXPLOSION');
+      expect(blastDeath.impulseX).toBeGreaterThan(10);
+    }
+
+    // 3. Turret kill
+    const turretState = createMatch({ seed: 503 });
+    const eng = addDefender(turretState, 'def_eng', 'Engineer');
+    eng.scrap = 100;
+    eng.x = 5;
+    eng.y = 5;
+    turretState.phase = 'SIEGE';
+    turretState.director.mode = 'HUMAN';
+    enqueueCommand(turretState, {
+      type: 'BUILD',
+      actorId: eng.id,
+      kind: 'TURRET',
+      tileX: 10,
+      tileY: 16,
+    });
+    stepMatch(turretState, FIXED_DT);
+    const zTurret = makeZombie('z_tu', 13.0, 16.5, 10, 0);
+    zTurret.speed = 0;
+    turretState.zombies.push(zTurret);
+    stepMatch(turretState, FIXED_DT);
+
+    const turretDeath = turretState.events.find((e) => e.kind === 'ZOMBIE_DEATH');
+    expect(turretDeath).toBeDefined();
+    if (turretDeath?.kind === 'ZOMBIE_DEATH') {
+      expect(turretDeath.cause).toBe('TURRET');
+      expect(turretDeath.impulseX).toBeGreaterThan(0);
+    }
+  });
 });
